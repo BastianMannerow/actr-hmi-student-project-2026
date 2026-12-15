@@ -210,7 +210,7 @@ Squirtle reads `visual_stimuli` directly. Its ACT-R model is created without a p
 
 ## 3D Arena
 
-The `space3d` level is a bounded 6 × 6 m arena that contains **only the agents** — no walls inside, no fire, no persons. Agents move continuously (W: 0.30 m forward, S: back, A/D: turn 45°), exactly the primitives a TurtleBot executes. A blocked drive (boundary or another robot) is a bump. The Level Editor is greyed out for this level, the human agent is not available, and fire/heat controls are hidden.
+The `space3d` level is a bounded 6 × 6 m arena that contains **only the agents** — no walls inside, no fire, no persons. There is no grid and no route: every robot has a continuous position and heading (random at start). Agents move with fixed steps (W: 0.30 m forward, S: back, A/D: turn 45°) or with **free motion** (key F): the adapter plans any rotation and any distance up to 0.40 m, which the TurtleBot executes directly as RotateAngle + DriveDistance. A blocked drive (boundary or another robot) is a bump. The Level Editor is greyed out for this level, the human agent is not available, and fire/heat controls are hidden.
 
 **Groups by colour.** Colours are handed out round-robin per created agent (green, blue, red, yellow, …), so 8 agents are 2 of each colour. The Pokémon are **Bisasam** (green), **Schiggy** (blue), **Glumanda** (red) and **Pikachu** (yellow). The rules are defined in one place, `ENEMY_COLOURS` in `simulation/world/space3d.py`:
 
@@ -258,6 +258,8 @@ The State Graph (Agent Analysis) shows no unreachable productions or dead ends (
 
 **Approach is a bit stronger than avoid (base utility).** Before searching, two productions compete: `SENSE_prioritise_friends` (look for the own colour and Pikachu first; base utility 1.2) and `SENSE_prioritise_threats` (look for enemies first; base utility 1.0). With utility noise 0.15 the approach strategy wins in about two of three cycles. In 3DSquirtleNoVisModule the same competition is `SENSE_scan_for_friends` / `SENSE_scan_for_threats`, which tells the adapter whom to attend first. These two base utilities are fixed (`fixed_utility_rules` in the model parameters, supported by `pyactr_extension.fix_utility_learning`), so utility learning cannot wash out the disposition; all other productions still learn.
 
+**Approach and avoid at the same time.** After locating the attended agent, 3DSquirtle asks its vision module whether the opposite urge is also present: a threat near the friend it attends (`DECIDE_look_for_threat_too`, `…_any_threat_too` for Pikachu) or a friend while it attends a threat (`DECIDE_look_for_friend_too`). If one is found, `DECIDE_blend_approach_avoid` hands over to the adapter, which combines attraction to friends (weight 1.2, repulsion once closer than the comfort distance) and repulsion from threats (weight 1.0) into one desired direction. The robot then turns by exactly that angle and drives (`MOVE_execute_steer`, free motion). Large turns become reversing. Otherwise the single-relation policies decide as before. In 3DSquirtleNoVisModule the adapter marks the percept with `counterpart yes`, and the same `DECIDE_blend_approach_avoid` production fires.
+
 **Wall and contact awareness (both 3D agents).** Contacts reach the model in two ways. On the TurtleBot the hardware bumper (`hazard_detection`) reports them. In the simulation, and as an extra safeguard in real life, a software contact sensor in the arena checks every drive before it happens: a blocked drive is never executed and is reported as a contact. Each contact says what was hit (`wall` with north/south/east/west, `agent`, or `unknown`), on which side (`front` when driving forward, `rear` when reversing) and where it came from (`bumper` or `software`). For a hardware bump the digital twin names the probable obstacle.
 
 - The adapter writes the contact into `hazard_imaginal` (`isa hazard status contact …`) and stores it as a `wall_contact` chunk in declarative memory.
@@ -266,7 +268,7 @@ The State Graph (Agent Analysis) shows no unreachable productions or dead ends (
 
 ### 3DSquirtleNoVisModule
 
-`agents/3DSquirtleNoVisModule.py` + `agents/3DSquirtleNoVisModuleAdapter.py` is the earlier variant **without** the pyactr visual module, kept for comparison. Its adapter reads the camera detections (colour, bearing, distance) directly from the environment, writes them into `perception_imaginal` and performs the relation tests, salience and steering arithmetic itself; the productions only sequence the goal phases and retrieve group membership. State Graph: 24 goal states, 61 transitions, no dead ends. Both variants can run together in the same arena (labels `#n` and `NoVis #n`).
+`agents/3DSquirtleNoVisModule.py` + `agents/3DSquirtleNoVisModuleAdapter.py` is the earlier variant **without** the pyactr visual module, kept for comparison. Its adapter reads the camera detections (colour, bearing, distance) directly from the environment (this variant also supports the approach/avoid blend and free motion), writes them into `perception_imaginal` and performs the relation tests, salience and steering arithmetic itself; the productions only sequence the goal phases and retrieve group membership. State Graph: 24 goal states, 61 transitions, no dead ends. Both variants can run together in the same arena (labels `#n` and `NoVis #n`).
 
 ## Agent Inspector
 

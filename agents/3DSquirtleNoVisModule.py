@@ -146,7 +146,7 @@ class Squirtle3DNoVisModule:
         actr.chunktype("self_model", "colour enemy_colour enemy_scope friend_colour pokemon")
         actr.chunktype(
             "percept",
-            "status focus_colour focus_side proximity visible_count",
+            "status focus_colour focus_side proximity visible_count counterpart",
         )
         actr.chunktype("social_appraisal", "colour relation tendency")
         actr.chunktype(
@@ -434,6 +434,9 @@ class Squirtle3DNoVisModule:
                     isa social_appraisal
                     relation {relation}
                     tendency {tendency}
+                    =perception_imaginal>
+                    isa percept
+                    counterpart ~yes
                     ==>
                     =g>
                     isa arena_goal
@@ -444,6 +447,29 @@ class Squirtle3DNoVisModule:
                 """,
                 utility=utility,
             )
+        # Approach and avoid at the same time: a friend and a threat are both
+        # perceived (percept counterpart yes) → one blended free motion.
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_blend_approach_avoid",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state social
+                focus =relation
+                outcome =outcome
+                =perception_imaginal>
+                isa percept
+                counterpart yes
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_blend
+                focus =relation
+                outcome both
+            """,
+        )
         # Two exploration strategies compete; utility learning decides which
         # one tends to produce contact with the in-group.
         for name, target_state, utility in (
@@ -580,6 +606,7 @@ class Squirtle3DNoVisModule:
             ("backward", "S"),
             ("turn_left", "A"),
             ("turn_right", "D"),
+            ("steer", "F"),   # free motion: any angle and distance (3D)
         ):
             model.productionstring(
                 name=f"{self.PHASE_MOVE}_execute_{action}",

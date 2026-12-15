@@ -72,6 +72,7 @@ class Squirtle3DAdapter:
         self.attended: dict[str, Any] | None = None
         self.attended_track: str | None = None
         self.planned_action = "turn_left"
+        self.planned_primitive: tuple[float, float] | None = None
         self.plan_reason = "progress"
         self.focus_relation = "none"
         self.pose_before: tuple[float, float, float] | None = None
@@ -131,6 +132,8 @@ class Squirtle3DAdapter:
             self._plan_explore()
         elif production == "DECIDE_explore_look_around":
             self._plan_scan_turn()
+        elif production == "DECIDE_blend_approach_avoid":
+            self._plan_blend()
         elif production == "AWARE_search_lost_ingroup":
             self._plan_search_estimate()
         elif production == "AWARE_avoid_lost_outgroup":
@@ -152,6 +155,7 @@ class Squirtle3DAdapter:
             "MOVE_execute_backward",
             "MOVE_execute_turn_left",
             "MOVE_execute_turn_right",
+            "MOVE_execute_steer",
         }:
             self._remember_pre_motion_state()
         elif production == "OUTCOME_inspect_motion":
@@ -475,6 +479,17 @@ class Squirtle3DAdapter:
         """Write motor plan and safety assessment, then request the safety check."""
         pose = self._pose()
         risk, band = "low", "free"
+        primitive = self.planned_primitive if action == "steer" else None
+        self.planned_primitive = None
+        if primitive is not None and abs(primitive[1]) > 1e-6:
+            heading = pose[2] + primitive[0]
+            direction = heading if primitive[1] > 0 else heading + math.pi
+            step = abs(primitive[1])
+            if self._clearance(direction, step + self.SAFETY_MARGIN) + 1e-6 < step + self.SAFETY_MARGIN:
+                risk, band = "high", "blocked"
+        if self.agent_construct is not None:
+            # The environment executes this on key F (free motion).
+            self.agent_construct.planned_primitive = primitive
         if action in {"forward", "backward"}:
             direction = pose[2] if action == "forward" else pose[2] + math.pi
             step = self._step_length()
@@ -509,6 +524,52 @@ class Squirtle3DAdapter:
         self._set_goal("MOVE", "check_safety", reason, "plan_ready")
 
     # ------------------------------------------------------------------
+    # BLEND: approach friends and avoid threats in one free motion
+    # ------------------------------------------------------------------
+    APPROACH_WEIGHT = 1.2   # same ratio as the base utilities (approach > avoid)
+    AVOID_WEIGHT = 1.0
+
+    def _plan_blend(self) -> None:
+        """Friend and threat are both perceived: one combined steering move.
+
+        Attraction to visible friends (repulsion once closer than the comfort
+        distance) plus repulsion from threats inside the flee radius gives a
+        desired direction; the robot turns by exactly that angle and drives a
+        distance that shrinks near friends. Large turns become reversing.
+        """
+        detections = self._detections()
+        vx = vy = 0.0
+        nearest_friend = None
+        for item in detections:
+            bearing, distance = float(item["bearing"]), float(item["distance"])
+            if item["colour"] in self.friend_colours:
+                pull = max(-1.0, min(1.0, (distance - self.COMFORT_DISTANCE) / 1.0))
+                vx += self.APPROACH_WEIGHT * pull * math.cos(bearing)
+                vy += self.APPROACH_WEIGHT * pull * math.sin(bearing)
+                if nearest_friend is None or distance < nearest_friend[1]:
+                    nearest_friend = (bearing, distance)
+            elif item["colour"] in self.enemy_colours and distance < self.FLEE_RADIUS:
+                push = (self.FLEE_RADIUS - distance) / self.FLEE_RADIUS + 0.2
+                vx -= self.AVOID_WEIGHT * push * math.cos(bearing)
+                vy -= self.AVOID_WEIGHT * push * math.sin(bearing)
+        magnitude = math.hypot(vx, vy)
+        if magnitude < 1e-3:
+            self._commit_plan("turn_left", "contact", 0.0)
+            return
+        rotation = math.atan2(vy, vx)          # egocentric: + is left
+        step = self._step_length() * min(1.0, 0.4 + magnitude)
+        if abs(rotation) > math.radians(135):
+            # Mostly backwards: reverse instead of turning around.
+            rotation = rotation - math.copysign(math.pi, rotation)
+            step = -step
+        if nearest_friend is not None and step > 0:
+            ahead = abs(nearest_friend[0] - rotation) < math.radians(35)
+            if ahead:
+                step = min(step, max(0.0, nearest_friend[1] - self.TOO_CLOSE))
+        self.planned_primitive = (rotation, step)
+        self._commit_plan("steer", "blend", rotation)
+
+    # ------------------------------------------------------------------
     # OUTCOME: compare before/after (arithmetic + boolean feedback)
     # ------------------------------------------------------------------
     def _remember_pre_motion_state(self) -> None:
@@ -527,7 +588,7 @@ class Squirtle3DAdapter:
         if self.bumped:
             outcome = "collision"
             self._register_contact()
-        elif self.plan_reason == "escaped" and (
+        elif self.plan_reason in {"escaped", "blend"} and (
             enemy_now is None
             or (self.enemy_distance_before is not None and enemy_now > self.enemy_distance_before)
         ):

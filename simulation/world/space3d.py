@@ -118,6 +118,7 @@ class ArenaSettings:
     agent_radius: float = 0.18
     step_length: float = 0.30
     turn_angle: float = math.radians(45.0)
+    max_free_distance: float = 0.40   # longest single free drive (m)
     camera_fov: float = math.radians(100.0)
     camera_range: float = 4.0
     distance_noise: float = 0.04
@@ -405,6 +406,21 @@ class Environment3D:
 
     def move_agent_right(self, agent: Any) -> bool:
         return self._move_key(agent, "D")
+
+    def move_agent_free(self, agent: Any) -> bool:
+        """Free motion: rotate by any angle, then drive any distance.
+
+        The agent's adapter leaves ``planned_primitive = (rotation_rad,
+        distance_m)`` on the agent; the ACT-R model triggers it with key F.
+        """
+        primitive = getattr(agent, "planned_primitive", None)
+        if not primitive:
+            return False
+        setattr(agent, "planned_primitive", None)
+        rotation, distance = primitive
+        limit = self.settings.max_free_distance
+        distance = max(-limit, min(limit, float(distance)))
+        return self.apply_primitive(agent, normalize_angle(float(rotation)), distance)
 
     def move_agent(self, agent: Any, dr: int, dc: int) -> bool:
         key = {(-1, 0): "W", (1, 0): "S", (0, -1): "A", (0, 1): "D"}.get((dr, dc))

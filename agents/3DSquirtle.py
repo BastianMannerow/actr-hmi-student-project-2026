@@ -142,6 +142,7 @@ class Squirtle3D:
         self._add_appraisal_productions(model)
         self._add_locate_productions(model)
         self._add_awareness_productions(model)
+        self._add_counterpart_productions(model)
         self._add_decision_productions(model)
         self._add_movement_productions(model)
         self._add_evaluation_productions(model)
@@ -626,7 +627,7 @@ class Squirtle3D:
                     =g>
                     isa arena_goal
                     phase {self.PHASE_DECIDE}
-                    state social
+                    state check_counterpart
                     focus {side}
                     outcome close
                 """,
@@ -680,7 +681,7 @@ class Squirtle3D:
                         =g>
                         isa arena_goal
                         phase {self.PHASE_DECIDE}
-                        state social
+                        state check_counterpart
                         focus {side}
                         outcome {proximity}
                     """,
@@ -789,6 +790,119 @@ class Squirtle3D:
     # ------------------------------------------------------------------
     # DECIDE: choose the social policy (one at a time)
     # ------------------------------------------------------------------
+    def _add_counterpart_productions(self, model) -> None:
+        """Approach and avoid at the same time.
+
+        After locating the attended agent, the model asks the vision module
+        whether the opposite urge is also present: a threat near the friend
+        it attends, or a friend while it attends a threat. If so, it blends
+        both into one free motion (``DECIDE_blend_approach_avoid``);
+        otherwise the single-relation policies below decide.
+        """
+        checks = (
+            # name, relation, self-model binding, request
+            ("look_for_threat_too", "ingroup",
+             "enemy_colour =other\n                    enemy_scope single",
+             f"value =other\n                    screen_y <{self.FLEE_PX}"),
+            ("look_for_any_threat_too", "ingroup",
+             "colour =own\n                    enemy_scope all",
+             f"value ~=own\n                    screen_y <{self.FLEE_PX}"),
+            ("look_for_friend_too", "outgroup",
+             "colour =other",
+             "value =other\n                    screen_y lowest"),
+        )
+        for name, relation, binding, request in checks:
+            model.productionstring(
+                name=f"{self.PHASE_DECIDE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state check_counterpart
+                    focus =side
+                    outcome =proximity
+                    =social_imaginal>
+                    isa social_appraisal
+                    relation {relation}
+                    =self_model_imaginal>
+                    isa self_model
+                    {binding}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state await_counterpart
+                    focus =side
+                    outcome =proximity
+                    +visual_location>
+                    isa _visuallocation
+                    {request}
+                """,
+            )
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_no_counterpart_for_neutral",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state check_counterpart
+                focus =side
+                outcome =proximity
+                =social_imaginal>
+                isa social_appraisal
+                relation neutral
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state social
+                focus =side
+                outcome =proximity
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_blend_approach_avoid",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state await_counterpart
+                focus =side
+                outcome =proximity
+                =visual_location>
+                isa _visuallocation
+                ?visual_location>
+                state free
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_blend
+                focus =side
+                outcome both
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_counterpart_absent",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state await_counterpart
+                focus =side
+                outcome =proximity
+                ?visual_location>
+                state error
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state social
+                focus =side
+                outcome =proximity
+            """,
+        )
+
     def _add_decision_productions(self, model) -> None:
         """Social policy as plain ACT-R productions.
 
@@ -1011,6 +1125,7 @@ class Squirtle3D:
             ("backward", "S"),
             ("turn_left", "A"),
             ("turn_right", "D"),
+            ("steer", "F"),   # free motion: any angle and distance (3D)
         ):
             model.productionstring(
                 name=f"{self.PHASE_MOVE}_execute_{action}",

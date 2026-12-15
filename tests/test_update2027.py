@@ -92,6 +92,17 @@ class ArenaTest(unittest.TestCase):
         self.env.poses[id(agent)] = Pose3D(3.0, 3.0, 0.0)
         self.assertIsNone(self.env.nearest_wall(agent, 0.35))
 
+    def test_free_motion_any_angle_and_distance(self):
+        agent = self.agents[0]
+        self.env.poses[id(agent)] = Pose3D(3.0, 3.0, 0.0)
+        agent.planned_primitive = (math.radians(23.0), 0.17)
+        self.assertTrue(self.env.move_agent_free(agent))
+        pose = self.env.pose_of(agent)
+        self.assertAlmostEqual(pose.heading, math.radians(23.0))
+        self.assertAlmostEqual(pose.x, 3.0 + 0.17 * math.cos(math.radians(23.0)))
+        self.assertIsNone(agent.planned_primitive)
+        self.assertFalse(self.env.move_agent_free(agent))  # nothing planned
+
     def test_contact_sensor_reports_agent(self):
         a, b = self.agents[0], self.agents[1]
         received = []
@@ -362,6 +373,32 @@ class Squirtle3DTest(unittest.TestCase):
                     if hazard:
                         break
             self.assertTrue(hazard, kind)
+            self.assertIsNone(simulation.last_error)
+
+    def test_approach_and_avoid_blend_into_free_motion(self):
+        for kind in ("3DSquirtleNoVisModule", "3DSquirtle"):
+            simulation = Simulation(Tracer())
+            simulation.start_simulation(
+                SimulationConfig(
+                    virtual_level="space3d",
+                    human_agent_enabled=False,
+                    agent_type_config={kind: AgentTypeConfig(count=8, print_agent_actions=False)},
+                )
+            )
+            fired = collections.Counter()
+            for step in range(60000):
+                simulation._execute_next_event(notify=False)
+                if step % 3000 == 2999:
+                    fired = collections.Counter(
+                        str(r.get("event", "")).split(":", 1)[1].strip()
+                        for r in simulation.interceptor.iter_all_records()
+                        if "RULE FIRED: DECIDE_blend" in str(r.get("event", ""))
+                        or "RULE FIRED: MOVE_execute_steer" in str(r.get("event", ""))
+                    )
+                    if fired["MOVE_execute_steer"]:
+                        break
+            self.assertGreater(fired["DECIDE_blend_approach_avoid"], 0, kind)
+            self.assertGreater(fired["MOVE_execute_steer"], 0, kind)
             self.assertIsNone(simulation.last_error)
 
     def test_human_agent_rejected_in_3d(self):

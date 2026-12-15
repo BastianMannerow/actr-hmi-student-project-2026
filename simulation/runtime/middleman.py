@@ -27,6 +27,8 @@ class Middleman:
             "A": self.experiment_environment.move_agent_left,
             "S": self.experiment_environment.move_agent_bottom,
             "D": self.experiment_environment.move_agent_right,
+            # Free motion (3D arena): rotate/drive by the agent's planned values.
+            "F": getattr(self.experiment_environment, "move_agent_free", None),
         }.get(str(key).upper())
         if movement is None:
             return False
