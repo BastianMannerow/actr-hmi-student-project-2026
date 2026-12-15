@@ -1,0 +1,604 @@
+"""3D Squirtle variant WITHOUT the pyactr visual module (comparison agent).
+
+Same task as ``3DSquirtle.py``, but perception does not run through
+``visual_location``/``visual``: the adapter reads the camera detections
+(colour, bearing, distance) directly from the environment and writes them
+into ``perception_imaginal``. Useful to compare both modelling approaches.
+
+The agent roams the object-free 3D arena. Every agent belongs to one of four
+colour groups. Squirtle prefers to stay close to its in-group (same colour),
+moves away from its out-group (the single hostile colour) and ignores the two
+neutral colours. When it loses sight of other agents it keeps a dynamic
+situational model of where they probably are and acts on that estimate.
+
+Cognition is strictly sequential: one goal state at a time, no parallel
+threads. The goal buffer carries the control flow (``phase``/``state``);
+purpose-specific imaginal buffers hold the intermediate representations:
+
+* ``self_model_imaginal``   – own colour, hostile colour, Pokémon identity
+* ``perception_imaginal``   – the currently attended camera detection
+* ``social_imaginal``       – in-/out-group appraisal of the attended agent
+* ``awareness_imaginal``    – estimate of an agent that is out of sight
+* ``navigation_imaginal``   – the motor plan (action, reason, heading error)
+* ``safety_imaginal``       – collision assessment of the planned action
+
+Group membership is stored as ``group_membership`` chunks in declarative
+memory and retrieved by productions. The adapter (``3DSquirtleNoVisModuleAdapter.py``)
+performs the boolean and arithmetic work: colour comparisons, coordinate
+transforms, track association, confidence decay, vector navigation and
+collision prediction, after which it sets the next goal state.
+"""
+
+from __future__ import annotations
+
+import pyactr as actr
+
+
+class Squirtle3DNoVisModule:
+    """ACT-R controller for group-aware free navigation in the 3D arena."""
+
+    uses_visual_module = False
+    analysis_control_slots = ("phase", "state")
+
+    PHASE_IDENTITY = "IDENTITY"
+    PHASE_SENSE = "SENSE"
+    PHASE_APPRAISE = "APPRAISE"
+    PHASE_AWARE = "AWARE"
+    PHASE_DECIDE = "DECIDE"
+    PHASE_NAVIGATE = "NAVIGATE"
+    PHASE_MOVE = "MOVE"
+    PHASE_OUTCOME = "OUTCOME"
+    PHASE_EVALUATE = "EVALUATE"
+
+    UTILITY_NOISE = 0.15
+    COLLISION_REWARD = -6.0
+    COHESION_REWARD = 4.0
+    ESCAPE_REWARD = 4.0
+    CONTACT_REWARD = 2.0
+
+    IMAGINAL_DELAYS = {
+        "self_model_imaginal": 0.20,
+        "perception_imaginal": 0.10,
+        "social_imaginal": 0.15,
+        "awareness_imaginal": 0.20,
+        "navigation_imaginal": 0.15,
+        "safety_imaginal": 0.10,
+    }
+
+    def __init__(self, environ):
+        self.environ = environ
+        self.this_agent_key = None
+        self.other_agents_key_list = None
+        self.actr_agent = actr.ACTRModel(
+            environment=None,
+            motor_prepared=True,
+            automatic_visual_search=False,
+            subsymbolic=True,
+        )
+        self.initial_goal = None
+
+    # ------------------------------------------------------------------
+    # Model construction
+    # ------------------------------------------------------------------
+    def build_agent(self, agent_list):
+        self.this_agent_key = agent_list[0]
+        self.other_agents_key_list = agent_list[1:]
+        model = self.actr_agent
+        model.model_parameters.update(
+            {
+                "utility_learning": True,
+                "utility_alpha": 0.2,
+                "utility_noise": self.UTILITY_NOISE,
+                "baselevel_learning": False,
+                "automatic_visual_search": False,
+            }
+        )
+        self._declare_chunk_types()
+        self._seed_semantic_memory(model)
+
+        self.initial_goal = actr.chunkstring(
+            string=f"""
+                isa arena_goal
+                phase {self.PHASE_IDENTITY}
+                state start
+                focus none
+                outcome none
+            """
+        )
+        for buffer_name, delay in self.IMAGINAL_DELAYS.items():
+            model.set_goal(name=buffer_name, delay=delay)
+
+        self._add_identity_productions(model)
+        self._add_sensing_productions(model)
+        self._add_appraisal_productions(model)
+        self._add_awareness_productions(model)
+        self._add_decision_productions(model)
+        self._add_movement_productions(model)
+        self._add_evaluation_productions(model)
+        return model
+
+    @staticmethod
+    def _declare_chunk_types() -> None:
+        actr.chunktype("arena_goal", "phase state focus outcome")
+        actr.chunktype("group_membership", "colour relation valence tendency")
+        actr.chunktype("colour_identity", "colour pokemon")
+        actr.chunktype(
+            "agent_track",
+            "track_id colour relation est_x est_y confidence last_seen",
+        )
+        actr.chunktype(
+            "motion_episode",
+            "episode_id action reason outcome",
+        )
+        actr.chunktype("self_model", "colour enemy_colour pokemon")
+        actr.chunktype(
+            "percept",
+            "status focus_colour focus_side proximity visible_count",
+        )
+        actr.chunktype("social_appraisal", "colour relation tendency")
+        actr.chunktype(
+            "awareness",
+            "status track_id colour est_side est_proximity confidence",
+        )
+        actr.chunktype("motor_plan", "action reason heading_band")
+        actr.chunktype("safety_check", "risk clearance_band")
+
+    @staticmethod
+    def _seed_semantic_memory(model) -> None:
+        """Invariant knowledge: which Pokémon represents which colour."""
+        for colour, pokemon in (
+            ("blue", "Schiggy"),
+            ("red", "Glumanda"),
+            ("green", "Bisasam"),
+            ("yellow", "Pikachu"),
+        ):
+            model.dm.add(
+                actr.chunkstring(
+                    string=f"""
+                        isa colour_identity
+                        colour {colour}
+                        pokemon {pokemon}
+                    """
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # IDENTITY: establish the own group and the group memberships
+    # ------------------------------------------------------------------
+    def _add_identity_productions(self, model) -> None:
+        self._transition(
+            model,
+            f"{self.PHASE_IDENTITY}_establish_self",
+            self.PHASE_IDENTITY,
+            "start",
+            self.PHASE_IDENTITY,
+            "adapter_identity",
+        )
+
+    # ------------------------------------------------------------------
+    # SENSE: read the camera through the adapter
+    # ------------------------------------------------------------------
+    def _add_sensing_productions(self, model) -> None:
+        model.productionstring(
+            name=f"{self.PHASE_SENSE}_scan_surroundings",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_SENSE}
+                state scan
+                focus =focus
+                outcome =outcome
+                =self_model_imaginal>
+                isa self_model
+                colour =own
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_SENSE}
+                state adapter_perceive
+                focus none
+                outcome none
+            """,
+        )
+
+    # ------------------------------------------------------------------
+    # APPRAISE: classify the attended agent via declarative memory
+    # ------------------------------------------------------------------
+    def _add_appraisal_productions(self, model) -> None:
+        model.productionstring(
+            name=f"{self.PHASE_APPRAISE}_request_group",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_APPRAISE}
+                state request_group
+                focus =focus
+                outcome =outcome
+                =perception_imaginal>
+                isa percept
+                status seen
+                focus_colour =colour
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_APPRAISE}
+                state await_group
+                focus =colour
+                outcome none
+                +retrieval>
+                isa group_membership
+                colour =colour
+            """,
+        )
+        for relation, tendency in (
+            ("ingroup", "approach"),
+            ("outgroup", "avoid"),
+            ("neutral", "ignore"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_APPRAISE}_classify_{relation}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_APPRAISE}
+                    state await_group
+                    focus =colour
+                    outcome =outcome
+                    =retrieval>
+                    isa group_membership
+                    colour =colour
+                    relation {relation}
+                    tendency {tendency}
+                    ==>
+                    +social_imaginal>
+                    isa social_appraisal
+                    colour =colour
+                    relation {relation}
+                    tendency {tendency}
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state social
+                    focus {relation}
+                    outcome none
+                """,
+            )
+        model.productionstring(
+            name=f"{self.PHASE_APPRAISE}_membership_unknown",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_APPRAISE}
+                state await_group
+                focus =colour
+                outcome =outcome
+                ?retrieval>
+                state error
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state explore
+                focus none
+                outcome unknown_colour
+            """,
+        )
+
+    # ------------------------------------------------------------------
+    # AWARE: situational awareness for agents that are out of sight
+    # ------------------------------------------------------------------
+    def _add_awareness_productions(self, model) -> None:
+        model.productionstring(
+            name=f"{self.PHASE_AWARE}_recall_track",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_AWARE}
+                state recall_track
+                focus =focus
+                outcome =outcome
+                =awareness_imaginal>
+                isa awareness
+                status lost
+                track_id =track
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_AWARE}
+                state await_track
+                focus =track
+                outcome none
+                +retrieval>
+                isa agent_track
+                track_id =track
+            """,
+        )
+        for relation, confidence, target_phase, target_state, name in (
+            ("ingroup", "high", self.PHASE_NAVIGATE, "adapter_search", "search_lost_ingroup"),
+            ("outgroup", "high", self.PHASE_NAVIGATE, "adapter_avoid_estimate", "avoid_lost_outgroup"),
+            ("neutral", "high", self.PHASE_DECIDE, "explore", "ignore_lost_neutral"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_AWARE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_AWARE}
+                    state await_track
+                    focus =track
+                    outcome =outcome
+                    =retrieval>
+                    isa agent_track
+                    track_id =track
+                    relation {relation}
+                    confidence {confidence}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {target_phase}
+                    state {target_state}
+                    focus {relation}
+                    outcome estimate_used
+                """,
+            )
+        model.productionstring(
+            name=f"{self.PHASE_AWARE}_estimate_too_vague",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_AWARE}
+                state await_track
+                focus =track
+                outcome =outcome
+                =retrieval>
+                isa agent_track
+                track_id =track
+                confidence low
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state explore
+                focus none
+                outcome estimate_vague
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_AWARE}_track_forgotten",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_AWARE}
+                state await_track
+                focus =track
+                outcome =outcome
+                ?retrieval>
+                state error
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state explore
+                focus none
+                outcome track_forgotten
+            """,
+        )
+
+    # ------------------------------------------------------------------
+    # DECIDE: choose the social policy (one at a time)
+    # ------------------------------------------------------------------
+    def _add_decision_productions(self, model) -> None:
+        for relation, tendency, target_state, name, utility in (
+            ("ingroup", "approach", "adapter_approach", "approach_ingroup", 0.5),
+            ("outgroup", "avoid", "adapter_flee", "flee_outgroup", 1.0),
+            ("neutral", "ignore", "adapter_explore", "ignore_neutral", 0.0),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_DECIDE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state social
+                    focus {relation}
+                    outcome =outcome
+                    =social_imaginal>
+                    isa social_appraisal
+                    relation {relation}
+                    tendency {tendency}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_NAVIGATE}
+                    state {target_state}
+                    focus {relation}
+                    outcome none
+                """,
+                utility=utility,
+            )
+        # Two exploration strategies compete; utility learning decides which
+        # one tends to produce contact with the in-group.
+        for name, target_state, utility in (
+            ("explore_roam", "adapter_explore", 0.3),
+            ("explore_look_around", "adapter_scan_turn", 0.2),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_DECIDE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state explore
+                    focus =focus
+                    outcome =outcome
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_NAVIGATE}
+                    state {target_state}
+                    focus none
+                    outcome none
+                """,
+                utility=utility,
+            )
+
+    # ------------------------------------------------------------------
+    # MOVE: safety veto, then one manual action
+    # ------------------------------------------------------------------
+    def _add_movement_productions(self, model) -> None:
+        model.productionstring(
+            name=f"{self.PHASE_MOVE}_safety_clear",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state check_safety
+                focus =focus
+                outcome =outcome
+                =safety_imaginal>
+                isa safety_check
+                risk low
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state ready
+                focus =focus
+                outcome =outcome
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_MOVE}_safety_veto",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state check_safety
+                focus =focus
+                outcome =outcome
+                =safety_imaginal>
+                isa safety_check
+                risk high
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_evade
+                focus =focus
+                outcome collision_risk
+            """,
+        )
+        for action, key in (
+            ("forward", "W"),
+            ("backward", "S"),
+            ("turn_left", "A"),
+            ("turn_right", "D"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_MOVE}_execute_{action}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_MOVE}
+                    state ready
+                    focus =focus
+                    outcome =outcome
+                    =navigation_imaginal>
+                    isa motor_plan
+                    action {action}
+                    reason =reason
+                    ?manual>
+                    state free
+                    ==>
+                    +manual>
+                    isa _manual
+                    cmd 'press_key'
+                    key '{key}'
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_OUTCOME}
+                    state inspect
+                    focus =focus
+                    outcome =reason
+                """,
+            )
+        model.productionstring(
+            name=f"{self.PHASE_OUTCOME}_inspect_motion",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_OUTCOME}
+                state inspect
+                focus =focus
+                outcome =outcome
+                ?manual>
+                state free
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_OUTCOME}
+                state adapter_check
+                focus =focus
+                outcome =outcome
+            """,
+        )
+
+    # ------------------------------------------------------------------
+    # EVALUATE: rewards drive utility learning, then sense again
+    # ------------------------------------------------------------------
+    def _add_evaluation_productions(self, model) -> None:
+        for outcome, name, reward in (
+            ("collision", "punish_collision", self.COLLISION_REWARD),
+            ("cohesion", "reward_cohesion", self.COHESION_REWARD),
+            ("escaped", "reward_escape", self.ESCAPE_REWARD),
+            ("contact", "reward_contact", self.CONTACT_REWARD),
+            ("progress", "record_progress", None),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_EVALUATE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_EVALUATE}
+                    state feedback
+                    focus =focus
+                    outcome {outcome}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state scan
+                    focus none
+                    outcome {outcome}
+                """,
+                reward=reward,
+            )
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _transition(
+        model,
+        name: str,
+        source_phase: str,
+        source_state: str,
+        target_phase: str,
+        target_state: str,
+    ) -> None:
+        model.productionstring(
+            name=name,
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {source_phase}
+                state {source_state}
+                focus =focus
+                outcome =outcome
+                ==>
+                =g>
+                isa arena_goal
+                phase {target_phase}
+                state {target_state}
+                focus =focus
+                outcome none
+            """,
+        )

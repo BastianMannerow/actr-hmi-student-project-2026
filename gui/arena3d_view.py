@@ -38,6 +38,13 @@ COLOUR_HEX = {
 SPRITE_HEIGHT_M = 0.42
 
 
+def _short_label(name: str) -> str:
+    """'3DSquirtle3' -> '#3', '3DSquirtleNoVisModule2' -> 'NoVis #2'."""
+    if name.startswith("3DSquirtleNoVisModule"):
+        return "NoVis #" + name[len("3DSquirtleNoVisModule"):]
+    return name.replace("3DSquirtle", "#")
+
+
 @dataclass
 class _Camera:
     yaw: float = math.radians(-120.0)
@@ -319,7 +326,7 @@ class Arena3DCanvas(QWidget):
         label_rect = QRectF(rect.center().x() - 70, rect.top() - 18, 140, 16)
         chip = QColor(COLOUR_HEX.get(colour, "#ffffff"))
         p.setPen(chip)
-        p.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, name.replace("3DSquirtle", "#"))
+        p.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, _short_label(name))
 
     def _paint_beliefs(self, p: QPainter, basis) -> None:
         if not self.belief_agent:

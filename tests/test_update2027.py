@@ -176,6 +176,28 @@ class Squirtle3DTest(unittest.TestCase):
         self.assertTrue(any("ENCODED VIS OBJECT" in str(r.get("event")) for r in visual_events))
         self.assertIsNone(simulation.last_error)
 
+    def test_novis_variant_runs_without_visual_module(self):
+        simulation = Simulation(Tracer())
+        simulation.start_simulation(
+            SimulationConfig(
+                virtual_level="space3d",
+                human_agent_enabled=False,
+                agent_type_config={"3DSquirtleNoVisModule": AgentTypeConfig(count=4, print_agent_actions=False)},
+            )
+        )
+        for _ in range(8000):
+            simulation._execute_next_event(notify=False)
+        fired = collections.Counter()
+        for record in simulation.interceptor.iter_all_records():
+            self.assertNotEqual(record.get("type"), "RUNTIME_ERROR", record.get("event"))
+            event = str(record.get("event", ""))
+            self.assertNotIn("ENCODED VIS OBJECT", event)
+            if "RULE FIRED" in event:
+                fired[event.split(":", 1)[1].strip().split("_")[0]] += 1
+        for phase in ("IDENTITY", "SENSE", "DECIDE", "MOVE"):
+            self.assertGreater(fired[phase], 0, phase)
+        self.assertIsNone(simulation.last_error)
+
     def test_human_agent_rejected_in_3d(self):
         config = SimulationConfig(virtual_level="space3d", human_agent_enabled=True)
         with self.assertRaises(ValueError):
@@ -185,11 +207,12 @@ class Squirtle3DTest(unittest.TestCase):
         from simulation.discovery.agent_discovery import AgentDiscovery
         from simulation.inspection.source_analysis import AgentSourceAnalyzer
 
-        info = next(i for i in AgentDiscovery().discover() if i.name == "3DSquirtle")
-        analysis = AgentSourceAnalyzer().analyze(info)
-        self.assertEqual(analysis.unreachable_productions, [])
-        self.assertEqual(list(analysis.dead_end_states), [])
-        self.assertGreater(len(analysis.transitions), 20)
+        for name in ("3DSquirtle", "3DSquirtleNoVisModule"):
+            info = next(i for i in AgentDiscovery().discover() if i.name == name)
+            analysis = AgentSourceAnalyzer().analyze(info)
+            self.assertEqual(analysis.unreachable_productions, [], name)
+            self.assertEqual(list(analysis.dead_end_states), [], name)
+            self.assertGreater(len(analysis.transitions), 20, name)
 
 
 if __name__ == "__main__":

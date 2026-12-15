@@ -250,6 +250,10 @@ pyactr details: the bundled vision module is patched for relative constraints (`
 
 The State Graph (Agent Analysis) shows 38 goal states and 86 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In 60,000-event runs with 4 agents, same-colour partners usually end up about 0.7–0.9 m apart and hostile pairs 2.4–4 m apart.
 
+### 3DSquirtleNoVisModule
+
+`agents/3DSquirtleNoVisModule.py` + `agents/3DSquirtleNoVisModuleAdapter.py` is the earlier variant **without** the pyactr visual module, kept for comparison. Its adapter reads the camera detections (colour, bearing, distance) directly from the environment, writes them into `perception_imaginal` and performs the relation tests, salience and steering arithmetic itself; the productions only sequence the goal phases and retrieve group membership. State Graph: 22 goal states, 43 transitions, no dead ends. Both variants can run together in the same arena (labels `#n` and `NoVis #n`).
+
 ## Agent Inspector
 
 Runtime agents are grouped by type. Selecting an agent displays:
