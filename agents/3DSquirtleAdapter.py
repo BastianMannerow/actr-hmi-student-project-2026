@@ -5,18 +5,20 @@ The adapter is invoked once after each production that hands control to it
 performs one bounded computation, writes the purpose-specific imaginal
 buffers and sets exactly one next goal state.
 
-Responsibilities
+Seeing, attending, classifying and locating visible agents is done by the
+ACT-R productions through the pyactr vision module (see ``3DSquirtle.py``).
+The adapter is responsible for:
 
-* **Boolean group logic** – own colour vs. perceived colour vs. hostile
-  colour decides in-group / out-group / neutral (written to declarative
-  memory as ``group_membership`` chunks).
-* **Arithmetic** – camera bearing/distance → arena coordinates, salience of
-  detections, track velocities, exponential confidence decay, steering
-  vectors and collision prediction.
+* **Boolean group logic** – own colour vs. hostile colour decides in-group /
+  out-group / neutral, written once to declarative memory as
+  ``group_membership`` chunks that the productions retrieve.
 * **Dynamic situational awareness** – agents that leave the camera view are
   kept as tracks (``agent_track`` chunks). Their position is extrapolated,
   their confidence decays over time and drops faster when the predicted
   location is inside the camera view but nobody is seen there.
+* **Arithmetic** – arena coordinates of detections, roaming headings,
+  steering towards/away from estimates and the clearance check of every
+  step the productions chose.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ class Squirtle3DAdapter:
         self.bumped = False
         self.episode_counter = 0
         self.roam_heading: float | None = None
+        self.scan_turns = 0
         self.roam_steps = 0
         self._pending_production_handoff: str | None = None
         self._pending_imaginal_delay = 0.0
@@ -100,11 +103,23 @@ class Squirtle3DAdapter:
         if production == "IDENTITY_establish_self":
             self._establish_identity()
         elif production == "SENSE_scan_surroundings":
-            self._perceive_and_attend()
-        elif production == "DECIDE_approach_ingroup":
-            self._plan_approach()
-        elif production == "DECIDE_flee_outgroup":
-            self._plan_flee()
+            self._update_awareness()
+        elif production == "SENSE_ingroup_not_visible":
+            self._recall_lost_agent()
+        elif production in {
+            "DECIDE_ingroup_back_off",
+            "DECIDE_ingroup_turn_left",
+            "DECIDE_ingroup_turn_right",
+            "DECIDE_ingroup_approach",
+            "DECIDE_outgroup_turn_away_right",
+            "DECIDE_outgroup_turn_away_left",
+            "DECIDE_outgroup_back_off",
+            "DECIDE_outgroup_dodge_left",
+            "DECIDE_outgroup_dodge_right",
+        }:
+            self._check_decided_action()
+        elif production == "DECIDE_ingroup_roam_together":
+            self._plan_roam_together()
         elif production in {"DECIDE_ignore_neutral", "DECIDE_explore_roam"}:
             self._plan_explore()
         elif production == "DECIDE_explore_look_around":
@@ -168,70 +183,46 @@ class Squirtle3DAdapter:
     # ------------------------------------------------------------------
     # SENSE: perception, track maintenance and attention
     # ------------------------------------------------------------------
-    def _perceive_and_attend(self) -> None:
+    def _update_awareness(self) -> None:
+        """Keep the track memory current; orientation itself is ACT-R vision.
+
+        Visible agents are found, attended and located by the productions in
+        ``3DSquirtle.py`` through the pyactr visual module. Here only the
+        arithmetic part of situational awareness runs: camera detections are
+        turned into arena coordinates, associated with tracks, and tracks
+        that are out of sight are extrapolated and lose confidence.
+        """
         detections = self._detections()
         pose = self._pose()
         now = self._now()
         seen_tracks = self._update_tracks(detections, pose, now)
         self._decay_tracks(pose, now, seen_tracks)
+        self._set_goal("SENSE", "search_threat", "none", "tracks_updated")
 
-        if detections:
-            # Salience: proximity, boosted for the hostile colour (threats
-            # are attended first), centred detections slightly preferred.
-            def salience(item: dict[str, Any]) -> float:
-                proximity = 1.0 / max(0.2, float(item["distance"]))
-                threat = 0.8 if item["colour"] == self.enemy_colour else 0.0
-                centrality = 0.3 * (1.0 - min(1.0, abs(float(item["bearing"])) / math.pi))
-                return proximity + threat + centrality
-
-            focus = max(detections, key=salience)
-            self.attended = focus
-            self._write_imaginal(
-                "perception_imaginal",
-                f"""
-                    isa percept
-                    status seen
-                    focus_colour {focus['colour']}
-                    focus_side {self._side(float(focus['bearing']))}
-                    proximity {self._proximity(float(focus['distance']))}
-                    visible_count {len(detections)}
-                """,
-            )
-            self._set_goal("APPRAISE", "request_group", str(focus["colour"]), "seen")
+    def _recall_lost_agent(self) -> None:
+        """No in-group member in view: is someone relevant probably nearby?"""
+        pose = self._pose()
+        visible = {item["colour"] for item in self._detections()}
+        lost = self._most_relevant_lost_track(pose, exclude_colours=visible - {self.enemy_colour})
+        if lost is None:
+            self._set_goal("SENSE", "search_any", "none", "nothing_lost")
             return
-
-        self.attended = None
+        track_id, track = lost
+        self.attended_track = track_id
+        bearing, distance = self._relative(pose, float(track["x"]), float(track["y"]))
         self._write_imaginal(
-            "perception_imaginal",
-            """
-                isa percept
-                status none
-                focus_colour none
-                focus_side none
-                proximity none
-                visible_count 0
+            "awareness_imaginal",
+            f"""
+                isa awareness
+                status lost
+                track_id {track_id}
+                colour {track['colour']}
+                est_side {self._side(bearing)}
+                est_proximity {self._proximity(distance)}
+                confidence {self._confidence_band(float(track['confidence']))}
             """,
         )
-        lost = self._most_relevant_lost_track(pose)
-        if lost is not None:
-            track_id, track = lost
-            self.attended_track = track_id
-            bearing, distance = self._relative(pose, float(track["x"]), float(track["y"]))
-            self._write_imaginal(
-                "awareness_imaginal",
-                f"""
-                    isa awareness
-                    status lost
-                    track_id {track_id}
-                    colour {track['colour']}
-                    est_side {self._side(bearing)}
-                    est_proximity {self._proximity(distance)}
-                    confidence {self._confidence_band(float(track['confidence']))}
-                """,
-            )
-            self._set_goal("AWARE", "recall_track", track_id, "lost")
-            return
-        self._set_goal("DECIDE", "explore", "none", "nothing_known")
+        self._set_goal("AWARE", "recall_track", track_id, "lost")
 
     def _detections(self) -> list[dict[str, Any]]:
         raw = getattr(self.agent_construct, "camera_detections", None) or []
@@ -310,10 +301,13 @@ class Squirtle3DAdapter:
                 continue
             self._store_track(track_id)
 
-    def _most_relevant_lost_track(self, pose):
+    def _most_relevant_lost_track(self, pose, exclude_colours=frozenset()):
         best = None
         best_score = 0.0
+        now = self._now()
         for track_id, track in self.tracks.items():
+            if track["colour"] in exclude_colours or float(track["last_seen"]) >= now:
+                continue
             relation = self._relation(str(track["colour"]))
             _, distance = self._relative(pose, float(track["x"]), float(track["y"]))
             weight = {"ingroup": 1.0, "outgroup": 1.3 if distance < self.FLEE_RADIUS else 0.4}.get(relation, 0.25)
@@ -344,44 +338,24 @@ class Squirtle3DAdapter:
     # ------------------------------------------------------------------
     # NAVIGATE: vector arithmetic → one motor plan
     # ------------------------------------------------------------------
-    def _plan_approach(self) -> None:
-        focus = self.attended or {"bearing": 0.0, "distance": self.COMFORT_DISTANCE}
-        bearing, distance = float(focus["bearing"]), float(focus["distance"])
-        if distance < self.TOO_CLOSE:
-            action = "backward"
-        elif abs(bearing) > self.ALIGN_TOLERANCE:
-            action = "turn_left" if bearing > 0 else "turn_right"
-        elif distance > self.COMFORT_DISTANCE:
-            action = "forward"
-        else:
-            # Comfortable distance reached: keep roaming randomly as a group.
-            # A step away is corrected by the next approach (cohesion leash).
-            action, _ = self._roam_action(self._pose())
-        self._commit_plan(action, "cohesion", bearing)
+    def _check_decided_action(self) -> None:
+        """ACT-R chose the action (goal focus) and reason (goal outcome)."""
+        buffer = pyactr_extension.get_goal(self.agent_construct)
+        chunk = next(iter(buffer), None) if buffer else None
+        action = str(getattr(chunk, "focus", "") or "").strip()
+        reason = str(getattr(chunk, "outcome", "") or "").strip()
+        if action not in {"forward", "backward", "turn_left", "turn_right"}:
+            action = "turn_left"
+        if reason not in {"cohesion", "escaped", "contact", "progress"}:
+            reason = "progress"
+        self._commit_plan(action, reason, 0.0)
 
-    def _plan_flee(self) -> None:
-        pose = self._pose()
-        focus = self.attended or {"bearing": 0.0, "distance": 1.0}
-        threat_x = math.cos(pose[2] + float(focus["bearing"]))
-        threat_y = math.sin(pose[2] + float(focus["bearing"]))
-        # Repulsion from the threat plus mild attraction to the in-group.
-        vx, vy = -threat_x * 1.5, -threat_y * 1.5
-        ingroup = self._ingroup_centroid()
-        if ingroup is not None:
-            dx, dy = ingroup[0] - pose[0], ingroup[1] - pose[1]
-            norm = max(0.1, math.hypot(dx, dy))
-            vx += dx / norm * 0.6
-            vy += dy / norm * 0.6
-        error = self._heading_error(pose, math.atan2(vy, vx))
-        if float(focus["distance"]) > self.FLEE_RADIUS and abs(error) <= self.ALIGN_TOLERANCE:
-            action = "forward"
-        elif abs(error) > self.ALIGN_TOLERANCE:
-            action = "turn_left" if error > 0 else "turn_right"
-        else:
-            action = "forward"
-        self._commit_plan(action, "escaped", error)
+    def _plan_roam_together(self) -> None:
+        action, error = self._roam_action(self._pose())
+        self._commit_plan(action, "cohesion", error)
 
     def _plan_explore(self) -> None:
+        self.scan_turns = 0
         pose = self._pose()
         ingroup = self._ingroup_centroid()
         if ingroup is not None and self.rng.random() < 0.6:
@@ -425,8 +399,13 @@ class Squirtle3DAdapter:
         return "forward", error
 
     def _plan_scan_turn(self) -> None:
-        action = "turn_left" if self.rng.random() < 0.6 else "turn_right"
-        self._commit_plan(action, "contact", 0.0)
+        # A full look around is 8 turns of 45°; after that, move on.
+        self.scan_turns += 1
+        if self.scan_turns > 8:
+            self.scan_turns = 0
+            self._plan_explore()
+            return
+        self._commit_plan("turn_left", "contact", 0.0)
 
     def _plan_search_estimate(self) -> None:
         pose = self._pose()

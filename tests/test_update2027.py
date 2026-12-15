@@ -70,6 +70,59 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(env.simulated_detections(a), [])
 
 
+class VisualModuleTest(unittest.TestCase):
+    def test_detections_become_pyactr_visual_objects(self):
+        from simulation.world.space3d import ColourDetection
+
+        frame = Environment3D.visual_frame(
+            [
+                ColourDetection("blue", math.radians(30.0), 0.6),
+                ColourDetection("red", math.radians(-10.0), 2.0),
+            ]
+        )
+        objects = {item["text"]: item["position"] for item in frame.values()}
+        self.assertEqual(objects["blue"], (128, 60))   # left of centre, 60 cm
+        self.assertEqual(objects["red"], (384, 200))   # slightly right, 2 m
+
+    def test_relative_visual_search_by_colour(self):
+        import pyactr as actr
+        from simulation.integrations import pyactr_extension
+
+        pyactr_extension.fix_pyactr()
+        environment = actr.Environment(focus_position=(320, 0))
+        model = actr.ACTRModel(environment=environment, automatic_visual_search=False)
+        actr.chunktype("probe", "state wanted")
+        model.goal.add(actr.chunkstring(string="isa probe state find wanted blue"))
+        model.productionstring(name="find_left_blue", string="""
+            =g>
+            isa probe
+            state find
+            wanted =c
+            ==>
+            =g>
+            isa probe
+            state done
+            +visual_location>
+            isa _visuallocation
+            value =c
+            screen_x <192
+            screen_y lowest
+        """)
+        stimuli = [{
+            "a": {"text": "blue", "position": (400, 50)},    # blue but right
+            "b": {"text": "blue", "position": (100, 300)},   # blue, left, far
+            "c": {"text": "blue", "position": (150, 120)},   # blue, left, nearer
+            "d": {"text": "red", "position": (50, 20)},
+        }]
+        simulation = model.simulation(
+            environment_process=environment.environment_process,
+            stimuli=stimuli, triggers=[set()], times=5, gui=False, trace=False,
+        )
+        simulation.run(0.2)
+        found = next(iter(simulation._Simulation__buffers["visual_location"]))
+        self.assertEqual((int(found.screen_x.values), int(found.screen_y.values)), (150, 120))
+
+
 class CameraDetectionTest(unittest.TestCase):
     def test_marker_bearing_and_distance(self):
         image = np.zeros((240, 320, 3), dtype=np.uint8)
@@ -105,7 +158,7 @@ class Squirtle3DTest(unittest.TestCase):
                 agent_type_config={"3DSquirtle": AgentTypeConfig(count=4, print_agent_actions=False)},
             )
         )
-        for _ in range(4000):
+        for _ in range(12000):
             simulation._execute_next_event(notify=False)
         fired = collections.Counter()
         for record in simulation.interceptor.iter_all_records():
@@ -115,6 +168,12 @@ class Squirtle3DTest(unittest.TestCase):
                 fired[event.split(":", 1)[1].strip().split("_")[0]] += 1
         for phase in ("IDENTITY", "SENSE", "DECIDE", "MOVE", "OUTCOME", "EVALUATE"):
             self.assertGreater(fired[phase], 0, phase)
+        # Orientation runs through the pyactr vision module.
+        visual_events = [
+            record for record in simulation.interceptor.iter_all_records()
+            if record.get("type") in {"visual", "visual_location"}
+        ]
+        self.assertTrue(any("ENCODED VIS OBJECT" in str(r.get("event")) for r in visual_events))
         self.assertIsNone(simulation.last_error)
 
     def test_human_agent_rejected_in_3d(self):

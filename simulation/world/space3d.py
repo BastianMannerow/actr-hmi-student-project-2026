@@ -398,8 +398,29 @@ class Environment3D:
     def detections_for(self, agent: Any) -> list[ColourDetection]:
         return self.simulated_detections(agent)
 
+    # Visual frame for the pyactr vision module: one visual object per
+    # detected agent, ``text`` = its colour, ``screen_x`` = bearing (320 is
+    # straight ahead, 6.4 px per degree, left is smaller), ``screen_y`` =
+    # distance in centimetres.
+    SCREEN_CENTRE_X = 320
+    PIXELS_PER_DEGREE = 6.4
+
+    @classmethod
+    def visual_frame(cls, detections: Iterable["ColourDetection"]) -> dict[str, dict[str, Any]]:
+        frame: dict[str, dict[str, Any]] = {}
+        for index, item in enumerate(detections):
+            screen_x = cls.SCREEN_CENTRE_X - math.degrees(item.bearing) * cls.PIXELS_PER_DEGREE
+            frame[f"agent{index}"] = {
+                "text": str(item.colour),
+                "position": (
+                    int(round(min(639.0, max(0.0, screen_x)))),
+                    int(round(max(1.0, item.distance * 100.0))),
+                ),
+            }
+        return frame
+
     def agent_stimulus(self, agent: Any):
-        """Middleman hook: publish camera detections instead of a grid frame."""
+        """Middleman hook: publish camera detections as pyactr visual objects."""
         detections = self.detections_for(agent)
         pose = self.poses.get(id(agent))
         agent.visual_stimuli = [item.to_dict() for item in detections]
@@ -411,7 +432,7 @@ class Environment3D:
         }
         agent.visual_frame_origin = (0, 0)
         agent.visual_frame_valid_positions = set()
-        return [set()], [{}]
+        return [set()], [self.visual_frame(detections)]
 
     # ------------------------------------------------------------------
     # Export

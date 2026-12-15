@@ -222,15 +222,33 @@ The `space3d` level is a bounded 6 × 6 m arena that contains **only the agents*
 
 `agents/3DSquirtle.py` + `agents/3DSquirtleAdapter.py`, built on the Squirtle structure. It roams randomly, stays close to its in-group without colliding and keeps away from the out-group. Cognition is strictly sequential, one goal phase after another:
 
-`IDENTITY → SENSE → (APPRAISE | AWARE) → DECIDE → MOVE (safety check) → OUTCOME → EVALUATE → SENSE …`
+`IDENTITY → SENSE → APPRAISE → LOCATE → DECIDE → MOVE (safety check) → OUTCOME → EVALUATE → SENSE …` (with `AWARE` for lost partners)
 
-- In-group and out-group are pyactr chunks (`group_membership`, `colour_identity`); every seen colour is appraised by a retrieval (`APPRAISE_classify_ingroup / outgroup / neutral`).
+**Orientation through the ACT-R vision module.** The arena publishes what each agent's camera sees as pyactr visual stimuli: every visible agent is one object whose `text` is its colour (`blue`, `red`, …) and whose position encodes the egocentric geometry. `screen_x` is the bearing (centre 320, left < 320, 6.4 px per degree) and `screen_y` is the distance (100 px per metre). The colours are therefore set in the environment, and the agent finds and attends them with ordinary ACT-R code in `3DSquirtle.py`:
+
+```
++visual_location> isa _visuallocation value =wanted screen_y <220     # threat nearby?
++visual>          isa _visual cmd move_attention screen_pos =visual_location
+=visual>          isa _visual value =colour                           # encoded colour
++retrieval>       isa group_membership colour =colour                 # in-/out-group?
++visual_location> isa _visuallocation value =colour screen_x <192 screen_y lowest   # left?
++visual_location> isa _visuallocation value =colour screen_y <45                   # close?
+```
+
+- `SENSE` searches for a threat (enemy colour within 2.2 m), then the in-group, then anybody. A failed search (`?visual_location> state error`) falls through to the next one.
+- `APPRAISE` encodes the attended object and classifies its colour by retrieval (`group_membership`, `colour_identity`).
+- `LOCATE` asks the vision module for the side (left/ahead/right) and the proximity (close/comfortable/far) of that colour.
+- `DECIDE` picks the action purely by productions (e.g. `outgroup_turn_away_right`, `ingroup_back_off`, `ingroup_approach`) and writes it into the goal.
+- The adapter keeps only what ACT-R cannot express: establishing the identity, track arithmetic for situational awareness, roaming headings, and the clearance/safety check before a robot moves.
+- In real-life mode the camera detections feed the same visual frame, so the model code is identical for simulation and robots.
+
+pyactr details: the bundled vision module is patched for relative constraints (`<N`, `>N`), `lowest/highest/closest` and value filters; a shift whose object moved slightly re-encodes the nearest object within 60 px; and `automatic_visual_buffering: False` keeps an encoded object in the buffer while the agent reasons about it.
+
 - Purpose-specific imaginals: `self_model`, `perception`, `social`, `awareness`, `navigation`, `safety`.
-- Boolean and arithmetic work lives in the adapter (relation tests, salience, track association, dead reckoning, clearance, heading errors); the adapter then sets the next goal state.
-- **Situational awareness:** every seen agent becomes a track (`agent_track` chunk). After losing sight, its position is extrapolated with damped velocity and its confidence decays (faster when the place should be visible but is empty). `AWARE_search_lost_ingroup` goes looking for a lost partner, `AWARE_avoid_lost_outgroup` keeps away from where an enemy probably is, vague estimates are dropped.
-- Group roaming keeps a random roam heading for a few steps; the cohesion leash pulls the partner back.
+- **Situational awareness:** every seen agent becomes a track (`agent_track` chunk). After losing sight, its position is extrapolated with damped velocity and its confidence decays. If the in-group is not visible, `AWARE` recalls the most relevant lost track and searches for it; vague estimates are dropped.
+- Group roaming keeps a random roam heading for a few steps.
 
-The State Graph (Agent Analysis) shows 22 goal states and 43 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In a 60,000-event run with 8 agents, same-colour partners end up about 0.65 m apart and hostile pairs about 4 m apart.
+The State Graph (Agent Analysis) shows 38 goal states and 86 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In 60,000-event runs with 4 agents, same-colour partners usually end up about 0.7–0.9 m apart and hostile pairs 2.4–4 m apart.
 
 ## Agent Inspector
 

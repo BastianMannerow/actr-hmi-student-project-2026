@@ -6,22 +6,31 @@ moves away from its out-group (the single hostile colour) and ignores the two
 neutral colours. When it loses sight of other agents it keeps a dynamic
 situational model of where they probably are and acts on that estimate.
 
+Orientation uses the pyactr **vision module**. The arena publishes every
+agent in the camera image as a visual object: ``value`` is its colour,
+``screen_x`` its bearing (320 = straight ahead, smaller = left) and
+``screen_y`` its distance in cm. The productions below search for colours
+(``+visual_location> value =enemy screen_y <220``), shift attention to read
+the colour (``+visual> cmd move_attention``), classify it with a retrieval
+of ``group_membership`` chunks and locate it with relative visual searches
+(``screen_x <192`` = left, ``screen_y <80`` = within comfort distance). The
+motor decision is a plain production as well.
+
 Cognition is strictly sequential: one goal state at a time, no parallel
 threads. The goal buffer carries the control flow (``phase``/``state``);
 purpose-specific imaginal buffers hold the intermediate representations:
 
 * ``self_model_imaginal``   – own colour, hostile colour, Pokémon identity
-* ``perception_imaginal``   – the currently attended camera detection
+* ``perception_imaginal``   – colour, side and proximity of the attended agent
 * ``social_imaginal``       – in-/out-group appraisal of the attended agent
 * ``awareness_imaginal``    – estimate of an agent that is out of sight
-* ``navigation_imaginal``   – the motor plan (action, reason, heading error)
+* ``navigation_imaginal``   – the motor plan (action, reason, heading band)
 * ``safety_imaginal``       – collision assessment of the planned action
 
-Group membership is stored as ``group_membership`` chunks in declarative
-memory and retrieved by productions. The adapter (``3DSquirtleAdapter.py``)
-performs the boolean and arithmetic work: colour comparisons, coordinate
-transforms, track association, confidence decay, vector navigation and
-collision prediction, after which it sets the next goal state.
+The adapter (``3DSquirtleAdapter.py``) only does what ACT-R cannot do
+symbolically: the group table at start-up, the arithmetic of the track
+memory for agents out of sight (dead reckoning, confidence decay), random
+roaming headings and the clearance check before a step.
 """
 
 from __future__ import annotations
@@ -32,18 +41,27 @@ import pyactr as actr
 class Squirtle3D:
     """ACT-R controller for group-aware free navigation in the 3D arena."""
 
-    uses_visual_module = False
+    uses_visual_module = True
     analysis_control_slots = ("phase", "state")
 
     PHASE_IDENTITY = "IDENTITY"
     PHASE_SENSE = "SENSE"
     PHASE_APPRAISE = "APPRAISE"
+    PHASE_LOCATE = "LOCATE"
     PHASE_AWARE = "AWARE"
     PHASE_DECIDE = "DECIDE"
     PHASE_NAVIGATE = "NAVIGATE"
     PHASE_MOVE = "MOVE"
     PHASE_OUTCOME = "OUTCOME"
     PHASE_EVALUATE = "EVALUATE"
+
+    # Visual geometry of the camera frame (see Environment3D.visual_frame):
+    # screen_x = 320 - 6.4 px per degree of bearing, screen_y = distance in cm.
+    LEFT_PX = 192        # more than 20° to the left
+    RIGHT_PX = 448       # more than 20° to the right
+    CLOSE_PX = 45        # closer than 0.45 m
+    COMFORT_PX = 80      # closer than 0.80 m
+    FLEE_PX = 220        # hostile agent closer than 2.2 m is a threat
 
     UTILITY_NOISE = 0.15
     COLLISION_REWARD = -6.0
@@ -65,7 +83,7 @@ class Squirtle3D:
         self.this_agent_key = None
         self.other_agents_key_list = None
         self.actr_agent = actr.ACTRModel(
-            environment=None,
+            environment=environ,
             motor_prepared=True,
             automatic_visual_search=False,
             subsymbolic=True,
@@ -86,6 +104,9 @@ class Squirtle3D:
                 "utility_noise": self.UTILITY_NOISE,
                 "baselevel_learning": False,
                 "automatic_visual_search": False,
+                # Keep an encoded object until the next deliberate shift;
+                # robots move, so the focus is often empty a moment later.
+                "automatic_visual_buffering": False,
             }
         )
         self._declare_chunk_types()
@@ -106,6 +127,7 @@ class Squirtle3D:
         self._add_identity_productions(model)
         self._add_sensing_productions(model)
         self._add_appraisal_productions(model)
+        self._add_locate_productions(model)
         self._add_awareness_productions(model)
         self._add_decision_productions(model)
         self._add_movement_productions(model)
@@ -174,45 +196,156 @@ class Squirtle3D:
     # SENSE: read the camera through the adapter
     # ------------------------------------------------------------------
     def _add_sensing_productions(self, model) -> None:
+        """Visual search with the pyactr vision module (no adapter).
+
+        The arena publishes every camera detection as a visual object whose
+        ``value`` is its colour; ``screen_x`` encodes the bearing (320 =
+        straight ahead, smaller = left) and ``screen_y`` the distance in cm.
+        Search order: nearby threat → nearest in-group member → anybody.
+        """
+        # The adapter only refreshes the track memory, then returns here.
+        self._transition(
+            model,
+            f"{self.PHASE_SENSE}_scan_surroundings",
+            self.PHASE_SENSE,
+            "scan",
+            self.PHASE_SENSE,
+            "adapter_perceive",
+        )
+        searches = (
+            # (production, from state, own/enemy binding, request, await state)
+            ("search_threat", "search_threat", "enemy_colour =wanted",
+             f"value =wanted\n                screen_y <{self.FLEE_PX}", "await_threat"),
+            ("search_ingroup", "search_ingroup", "colour =wanted",
+             "value =wanted\n                screen_y lowest", "await_ingroup"),
+        )
+        for name, state, binding, request, await_state in searches:
+            model.productionstring(
+                name=f"{self.PHASE_SENSE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state {state}
+                    focus =focus
+                    outcome =outcome
+                    =self_model_imaginal>
+                    isa self_model
+                    {binding}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state {await_state}
+                    focus none
+                    outcome none
+                    +visual_location>
+                    isa _visuallocation
+                    {request}
+                """,
+            )
         model.productionstring(
-            name=f"{self.PHASE_SENSE}_scan_surroundings",
+            name=f"{self.PHASE_SENSE}_search_anybody",
             string=f"""
                 =g>
                 isa arena_goal
                 phase {self.PHASE_SENSE}
-                state scan
+                state search_any
                 focus =focus
                 outcome =outcome
-                =self_model_imaginal>
-                isa self_model
-                colour =own
                 ==>
                 =g>
                 isa arena_goal
                 phase {self.PHASE_SENSE}
-                state adapter_perceive
+                state await_any
                 focus none
                 outcome none
+                +visual_location>
+                isa _visuallocation
+                screen_y lowest
             """,
         )
+        # Found something: shift attention to it to read its colour.
+        for await_state, name in (
+            ("await_threat", "threat_seen"),
+            ("await_ingroup", "ingroup_seen"),
+            ("await_any", "agent_seen"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_SENSE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state {await_state}
+                    focus =focus
+                    outcome =outcome
+                    =visual_location>
+                    isa _visuallocation
+                    ?visual_location>
+                    state free
+                    ?visual>
+                    state free
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_APPRAISE}
+                    state attend
+                    focus none
+                    outcome {name}
+                    +visual>
+                    isa _visual
+                    cmd move_attention
+                    screen_pos =visual_location
+                """,
+            )
+        # Nothing found: fall through to the next search.
+        for await_state, name, target_phase, target_state in (
+            ("await_threat", "no_threat", self.PHASE_SENSE, "search_ingroup"),
+            ("await_ingroup", "ingroup_not_visible", self.PHASE_AWARE, "adapter_recall"),
+            ("await_any", "nobody_visible", self.PHASE_DECIDE, "explore"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_SENSE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state {await_state}
+                    focus =focus
+                    outcome =outcome
+                    ?visual_location>
+                    state error
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {target_phase}
+                    state {target_state}
+                    focus none
+                    outcome {name}
+                """,
+            )
 
     # ------------------------------------------------------------------
     # APPRAISE: classify the attended agent via declarative memory
     # ------------------------------------------------------------------
     def _add_appraisal_productions(self, model) -> None:
+        """Read the attended colour and classify it via declarative memory."""
         model.productionstring(
-            name=f"{self.PHASE_APPRAISE}_request_group",
+            name=f"{self.PHASE_APPRAISE}_identify_colour",
             string=f"""
                 =g>
                 isa arena_goal
                 phase {self.PHASE_APPRAISE}
-                state request_group
+                state attend
                 focus =focus
                 outcome =outcome
-                =perception_imaginal>
-                isa percept
-                status seen
-                focus_colour =colour
+                =visual>
+                isa _visual
+                value =colour
+                value ~None
+                ?visual>
+                state free
                 ==>
                 =g>
                 isa arena_goal
@@ -223,6 +356,31 @@ class Squirtle3D:
                 +retrieval>
                 isa group_membership
                 colour =colour
+            """,
+        )
+        # The object moved out of the attended spot before it was encoded
+        # (continuous world): look again.
+        model.productionstring(
+            name=f"{self.PHASE_APPRAISE}_object_lost",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_APPRAISE}
+                state attend
+                focus =focus
+                outcome =outcome
+                =visual>
+                isa _visual
+                value None
+                ?visual>
+                state free
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_SENSE}
+                state search_threat
+                focus none
+                outcome object_lost
             """,
         )
         for relation, tendency in (
@@ -252,10 +410,10 @@ class Squirtle3D:
                     tendency {tendency}
                     =g>
                     isa arena_goal
-                    phase {self.PHASE_DECIDE}
-                    state social
-                    focus {relation}
-                    outcome none
+                    phase {self.PHASE_LOCATE}
+                    state side
+                    focus =colour
+                    outcome {relation}
                 """,
             )
         model.productionstring(
@@ -278,6 +436,182 @@ class Squirtle3D:
                 outcome unknown_colour
             """,
         )
+
+    # ------------------------------------------------------------------
+    # LOCATE: where is the attended colour? (relative visual searches)
+    # ------------------------------------------------------------------
+    def _add_locate_productions(self, model) -> None:
+        """Side and distance from ``screen_x`` / ``screen_y`` constraints.
+
+        ACT-R itself has no arithmetic, so the location is read with
+        relative visual-location requests (``screen_x <192`` = left of the
+        heading corridor, ``screen_y <45`` = closer than 45 cm, ...). The
+        result is kept in the goal (``focus`` = side, ``outcome`` =
+        proximity) together with the relation in ``social_imaginal``.
+        """
+        for state, request, await_state in (
+            ("side", f"screen_x <{self.LEFT_PX}", "await_left"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_LOCATE}_check_left",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state {state}
+                    focus =colour
+                    outcome =relation
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state {await_state}
+                    focus =colour
+                    outcome =relation
+                    +visual_location>
+                    isa _visuallocation
+                    value =colour
+                    {request}
+                    screen_y lowest
+                """,
+            )
+        model.productionstring(
+            name=f"{self.PHASE_LOCATE}_not_left",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_LOCATE}
+                state await_left
+                focus =colour
+                outcome =relation
+                ?visual_location>
+                state error
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_LOCATE}
+                state await_right
+                focus =colour
+                outcome =relation
+                +visual_location>
+                isa _visuallocation
+                value =colour
+                screen_x >{self.RIGHT_PX}
+                screen_y lowest
+            """,
+        )
+        for await_state, name, side, condition in (
+            ("await_left", "on_left", "left", "=visual_location>\n                    isa _visuallocation\n                    ?visual_location>\n                    state free"),
+            ("await_right", "on_right", "right", "=visual_location>\n                    isa _visuallocation\n                    ?visual_location>\n                    state free"),
+            ("await_right", "ahead", "ahead", "?visual_location>\n                    state error"),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_LOCATE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state {await_state}
+                    focus =colour
+                    outcome =relation
+                    {condition}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state distance_{side}
+                    focus =colour
+                    outcome =relation
+                    +visual_location>
+                    isa _visuallocation
+                    value =colour
+                    screen_y <{self.CLOSE_PX}
+                """,
+            )
+        for side in ("left", "right", "ahead"):
+            model.productionstring(
+                name=f"{self.PHASE_LOCATE}_{side}_close",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state distance_{side}
+                    focus =colour
+                    outcome =relation
+                    =visual_location>
+                    isa _visuallocation
+                    ?visual_location>
+                    state free
+                    ==>
+                    +perception_imaginal>
+                    isa percept
+                    status seen
+                    focus_colour =colour
+                    focus_side {side}
+                    proximity close
+                    visible_count some
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_DECIDE}
+                    state social
+                    focus {side}
+                    outcome close
+                """,
+            )
+            model.productionstring(
+                name=f"{self.PHASE_LOCATE}_{side}_not_close",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state distance_{side}
+                    focus =colour
+                    outcome =relation
+                    ?visual_location>
+                    state error
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_LOCATE}
+                    state comfort_{side}
+                    focus =colour
+                    outcome =relation
+                    +visual_location>
+                    isa _visuallocation
+                    value =colour
+                    screen_y <{self.COMFORT_PX}
+                """,
+            )
+            for name, proximity, condition in (
+                ("comfortable", "comfort", "=visual_location>\n                        isa _visuallocation\n                        ?visual_location>\n                        state free"),
+                ("far", "far", "?visual_location>\n                        state error"),
+            ):
+                model.productionstring(
+                    name=f"{self.PHASE_LOCATE}_{side}_{name}",
+                    string=f"""
+                        =g>
+                        isa arena_goal
+                        phase {self.PHASE_LOCATE}
+                        state comfort_{side}
+                        focus =colour
+                        outcome =relation
+                        {condition}
+                        ==>
+                        +perception_imaginal>
+                        isa percept
+                        status seen
+                        focus_colour =colour
+                        focus_side {side}
+                        proximity {proximity}
+                        visible_count some
+                        =g>
+                        isa arena_goal
+                        phase {self.PHASE_DECIDE}
+                        state social
+                        focus {side}
+                        outcome {proximity}
+                    """,
+                )
 
     # ------------------------------------------------------------------
     # AWARE: situational awareness for agents that are out of sight
@@ -383,11 +717,25 @@ class Squirtle3D:
     # DECIDE: choose the social policy (one at a time)
     # ------------------------------------------------------------------
     def _add_decision_productions(self, model) -> None:
-        for relation, tendency, target_state, name, utility in (
-            ("ingroup", "approach", "adapter_approach", "approach_ingroup", 0.5),
-            ("outgroup", "avoid", "adapter_flee", "flee_outgroup", 1.0),
-            ("neutral", "ignore", "adapter_explore", "ignore_neutral", 0.0),
-        ):
+        """Social policy as plain ACT-R productions.
+
+        relation (social_imaginal) × side (goal focus) × proximity (goal
+        outcome) → one motor action. The adapter only checks whether the
+        chosen step is safe (clearance arithmetic) before it is executed.
+        """
+        policies = (
+            # name, relation, side test, proximity test, action, reason, utility
+            ("ingroup_back_off", "ingroup", "=side", "close", "backward", "cohesion", 0.6),
+            ("ingroup_turn_left", "ingroup", "left", "~close", "turn_left", "cohesion", 0.5),
+            ("ingroup_turn_right", "ingroup", "right", "~close", "turn_right", "cohesion", 0.5),
+            ("ingroup_approach", "ingroup", "ahead", "far", "forward", "cohesion", 0.5),
+            ("outgroup_turn_away_right", "outgroup", "left", "=proximity", "turn_right", "escaped", 1.0),
+            ("outgroup_turn_away_left", "outgroup", "right", "=proximity", "turn_left", "escaped", 1.0),
+            ("outgroup_back_off", "outgroup", "ahead", "close", "backward", "escaped", 1.2),
+            ("outgroup_dodge_left", "outgroup", "ahead", "~close", "turn_left", "escaped", 1.0),
+            ("outgroup_dodge_right", "outgroup", "ahead", "~close", "turn_right", "escaped", 1.0),
+        )
+        for name, relation, side, proximity, action, reason, utility in policies:
             model.productionstring(
                 name=f"{self.PHASE_DECIDE}_{name}",
                 string=f"""
@@ -395,22 +743,65 @@ class Squirtle3D:
                     isa arena_goal
                     phase {self.PHASE_DECIDE}
                     state social
-                    focus {relation}
-                    outcome =outcome
+                    focus {side}
+                    outcome {proximity}
                     =social_imaginal>
                     isa social_appraisal
                     relation {relation}
-                    tendency {tendency}
                     ==>
                     =g>
                     isa arena_goal
                     phase {self.PHASE_NAVIGATE}
-                    state {target_state}
-                    focus {relation}
-                    outcome none
+                    state adapter_safety
+                    focus {action}
+                    outcome {reason}
                 """,
                 utility=utility,
             )
+        # In-group within a comfortable distance (any side): roam on together.
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_ingroup_roam_together",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state social
+                focus =side
+                outcome comfort
+                =social_imaginal>
+                isa social_appraisal
+                relation ingroup
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_roam
+                focus ingroup
+                outcome none
+            """,
+            utility=0.5,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_DECIDE}_ignore_neutral",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_DECIDE}
+                state social
+                focus =side
+                outcome =proximity
+                =social_imaginal>
+                isa social_appraisal
+                relation neutral
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_explore
+                focus neutral
+                outcome none
+            """,
+        )
         # Two exploration strategies compete; utility learning decides which
         # one tends to produce contact with the in-group.
         for name, target_state, utility in (

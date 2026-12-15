@@ -25,6 +25,9 @@ from pyactr.utilities import ACTRError
 
 
 _VISUAL_PATCHED = False
+#: Max. distance (px) between a searched location and the object that is
+#: encoded when attention arrives (objects in continuous worlds move).
+SHIFT_TOLERANCE_PX = 60.0
 
 
 def fix_pyactr() -> None:
@@ -91,74 +94,130 @@ def fix_pyactr() -> None:
             raise ACTRError(f"The chunk '{otherchunk}' is not defined correctly; {e}")
         chunk_used_for_search = chunks.Chunk(utilities.VISUALLOCATION, **mod_attr_val)
 
-        found, found_stim = None, None
+        def slot_text(name: str) -> str | None:
+            value = getattr(chunk_used_for_search, name, None)
+            if value is None or value == chunk_used_for_search.EmptyValue():
+                return None
+            raw = getattr(value, "values", value)
+            text = str(raw).strip()
+            return text or None
 
-        # Iterate over all stimuli present in the environment
+        constraints = {axis: slot_text(f"screen_{axis}") for axis in ("x", "y")}
+        wanted_value = slot_text("value")
+        attended_flag = extra_tests.get("attended", None)
+
+        candidates = []
         for each in self.environment.stimulus:
             stim_attrs = self.environment.stimulus[each]
-
             # Enforce attended flag and FINST history
-            attended_flag = extra_tests.get("attended", None)
             if attended_flag in (False, "False"):
-                # Request: unattended item
                 if self.finst and stim_attrs in self.recent:
                     continue
-            elif attended_flag not in (False, "False") and attended_flag is not None:
-                # Request: attended item
+            elif attended_flag is not None:
                 if self.finst and stim_attrs not in self.recent:
                     continue
-
-            # Optional text-value filter
-            if (
-                chunk_used_for_search.value != chunk_used_for_search.EmptyValue()
-                and chunk_used_for_search.value.values != stim_attrs.get("text")
-            ):
+            # Text-value filter (e.g. search for a colour): ``value blue``
+            if wanted_value is not None and wanted_value != str(stim_attrs.get("text")):
                 continue
-
-            # Extract pixel coordinates
-            position = (int(stim_attrs["position"][0]), int(stim_attrs["position"][1]))
-
-            # Screen coordinate constraints (absolute equality)
             try:
-                if (
-                    chunk_used_for_search.screen_x.values
-                    and int(chunk_used_for_search.screen_x.values) != position[0]
-                ):
+                position = (int(stim_attrs["position"][0]), int(stim_attrs["position"][1]))
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            accepted = True
+            for index, axis in enumerate(("x", "y")):
+                constraint = constraints[axis]
+                if constraint is None or constraint in {
+                    utilities.VISIONLOWEST, utilities.VISIONHIGHEST, utilities.VISIONCLOSEST,
+                }:
                     continue
-            except (TypeError, ValueError, AttributeError):
-                pass
-            try:
-                if (
-                    chunk_used_for_search.screen_y.values
-                    and int(chunk_used_for_search.screen_y.values) != position[1]
-                ):
-                    continue
-            except (TypeError, ValueError, AttributeError):
-                pass
+                coordinate = position[index]
+                try:
+                    if constraint[0] == utilities.VISIONSMALLER:
+                        accepted = coordinate < float(constraint[1:])
+                    elif constraint[0] == utilities.VISIONGREATER:
+                        accepted = coordinate > float(constraint[1:])
+                    else:
+                        accepted = coordinate == int(float(constraint))
+                except (TypeError, ValueError):
+                    accepted = True
+                if not accepted:
+                    break
+            if accepted:
+                candidates.append((position, stim_attrs))
 
-            # Build a visible-location chunk from the stimulus attributes
-            found_stim = stim_attrs
-            # Application metadata is deliberately kept outside the pyactr
-            # stimulus dictionary. Standard _visuallocation chunks only need
-            # screen coordinates; arbitrary keys would become unsupported
-            # chunk slots and can crash chunk construction.
-            filtered = {}
-            visible_chunk = chunks.makechunk(
-                nameofchunk="vis1",
-                typename="_visuallocation",
-                **filtered,
-            )
+        if not candidates:
+            return None, None
 
-            # Check for structural compatibility with the query chunk
-            if visible_chunk <= chunk_used_for_search:
-                temp_dict = visible_chunk._asdict()
-                temp_dict.update({"screen_x": position[0], "screen_y": position[1]})
-                found = chunks.Chunk(utilities.VISUALLOCATION, **temp_dict)
-                break  # return first compatible match
+        # Ordinal constraints pick one candidate (pyactr semantics).
+        def score(item):
+            position = item[0]
+            keys = []
+            for index, axis in enumerate(("x", "y")):
+                constraint = constraints[axis]
+                if constraint == utilities.VISIONLOWEST:
+                    keys.append(position[index])
+                elif constraint == utilities.VISIONHIGHEST:
+                    keys.append(-position[index])
+            if utilities.VISIONCLOSEST in (constraints["x"], constraints["y"]):
+                keys.append(
+                    utilities.calculate_pythagorean_distance(
+                        self.environment.current_focus, position
+                    )
+                )
+            return tuple(keys)
 
+        position, found_stim = min(candidates, key=score)
+        # Application metadata is deliberately kept outside the pyactr
+        # stimulus dictionary. Standard _visuallocation chunks only need
+        # screen coordinates (plus the value used for search).
+        found = chunks.Chunk(
+            utilities.VISUALLOCATION,
+            screen_x=position[0],
+            screen_y=position[1],
+        )
         return found, found_stim
 
     vision.VisualLocation.find = patched_find
+
+    _original_shift = vision.Visual.shift
+
+    def patched_shift(self, otherchunk, harvest=None, actrvariables=None, model_parameters=None):
+        """Encode the object nearest to the attended location.
+
+        pyactr only encodes ``value`` when an object is still at exactly the
+        searched pixel. In continuous worlds (moving robots, sensor noise) the
+        object has usually moved a little between search and attention
+        shift; the object closest to the location within
+        ``SHIFT_TOLERANCE_PX`` is then encoded instead (nothing otherwise).
+        """
+        new_chunk, timing, landing_site = _original_shift(
+            self, otherchunk, harvest=harvest, actrvariables=actrvariables,
+            model_parameters=model_parameters,
+        )
+        try:
+            value = str(new_chunk.value).strip()
+            if value and value != "None":
+                return new_chunk, timing, landing_site
+            position = new_chunk.screen_pos.values
+            x, y = float(position.screen_x.values), float(position.screen_y.values)
+        except (AttributeError, TypeError, ValueError):
+            return new_chunk, timing, landing_site
+        best, best_distance = None, SHIFT_TOLERANCE_PX
+        for stimulus in getattr(self.environment, "stimulus", {}).values():
+            try:
+                sx, sy = float(stimulus["position"][0]), float(stimulus["position"][1])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            distance = ((sx - x) ** 2 + (sy - y) ** 2) ** 0.5
+            if distance <= best_distance:
+                best, best_distance = stimulus, distance
+        if best is not None:
+            attributes = dict(new_chunk._asdict())
+            attributes["value"] = str(best["text"])
+            new_chunk = chunks.Chunk(self._VISUAL, **attributes)
+        return new_chunk, timing, landing_site
+
+    vision.Visual.shift = patched_shift
 
 
 def sanitize_visual_frame(frame: Any) -> dict[str, dict[str, Any]]:
@@ -251,7 +310,9 @@ def publish_visual_stimulus(agent_construct: Any) -> dict[str, dict[str, Any]]:
 
             if isinstance(buffer, vision.Visual) and bool(
                 getattr(buffer, "attend_automatic", False)
-            ):
+            ) and bool(parameters.get("automatic_visual_buffering", True)):
+                # Models in continuous worlds can switch this off: otherwise
+                # an encoded object is dropped as soon as it leaves the focus.
                 selected = _foveal_stimulus(buffer, values)
                 if selected is None:
                     if buffer:
