@@ -128,6 +128,7 @@ class Environment3D:
         self._agents: dict[int, Any] = {}
         self._order: list[int] = []
         self.bump_count: dict[str, int] = {}
+        self.last_contact: dict[str, dict[str, Any]] = {}
         self.trails: dict[str, list[tuple[float, float]]] = {}
         for index, agent in enumerate(agents):
             self._place(agent, index)
@@ -256,6 +257,60 @@ class Environment3D:
                 return max(0.0, travelled - step)
         return distance
 
+    def contact_info(self, agent: Any, direction: float, distance: float) -> dict[str, str]:
+        """Software contact sensor: what blocks a drive along ``direction``.
+
+        Returns ``obstacle`` (wall/agent), ``wall`` (north/south/east/west or
+        none), ``colour`` of a blocking agent and the egocentric ``side``
+        (front when driving forward, rear when reversing).
+        """
+        pose = self.poses.get(id(agent))
+        info = {"obstacle": "unknown", "wall": "none", "colour": "none", "side": "front"}
+        if pose is None:
+            return info
+        info["side"] = "front" if abs(normalize_angle(direction - pose.heading)) < math.pi / 2 else "rear"
+        free = self.clearance(agent, direction, distance)
+        x = pose.x + math.cos(direction) * (free + 0.05)
+        y = pose.y + math.sin(direction) * (free + 0.05)
+        radius = self.settings.agent_radius
+        identifier = id(agent)
+        for other_id, other in self.poses.items():
+            if other_id != identifier and (other.x - x) ** 2 + (other.y - y) ** 2 < (radius * 2) ** 2:
+                info["obstacle"] = "agent"
+                for candidate in getattr(self.simulation, "spatial_agents", ()) or ():
+                    if id(candidate) == other_id:
+                        info["colour"] = str(getattr(candidate, "group_colour", "none"))
+                return info
+        walls = {
+            "west": x - radius,
+            "east": self.settings.width - radius - x,
+            "south": y - radius,
+            "north": self.settings.depth - radius - y,
+        }
+        info["obstacle"] = "wall"
+        info["wall"] = min(walls, key=walls.get)
+        return info
+
+    def nearest_wall(self, agent: Any, radius: float = 0.5) -> dict[str, Any] | None:
+        """Software wall sensing: closest wall within ``radius`` (egocentric)."""
+        pose = self.poses.get(id(agent))
+        if pose is None:
+            return None
+        distances = self.wall_distances(agent)
+        wall = min(distances, key=distances.get)
+        gap = distances[wall] - self.settings.agent_radius
+        if gap > radius:
+            return None
+        normal = {"east": 0.0, "north": math.pi / 2, "west": math.pi, "south": -math.pi / 2}[wall]
+        relative = normalize_angle(normal - pose.heading)
+        if abs(relative) <= math.pi / 4:
+            side = "front"
+        elif abs(relative) >= 3 * math.pi / 4:
+            side = "rear"
+        else:
+            side = "left" if relative > 0 else "right"
+        return {"wall": wall, "side": side, "gap": max(0.0, gap)}
+
     def wall_distances(self, agent: Any) -> dict[str, float]:
         pose = self.poses.get(id(agent))
         if pose is None:
@@ -292,7 +347,8 @@ class Environment3D:
             if free + 1e-6 < abs(distance):
                 pose.heading = heading
                 self._changed(agent)
-                self.register_bumping(agent, reason="collision")
+                contact = self.contact_info(agent, direction, abs(distance))
+                self.register_bumping(agent, reason="collision", source="software", **contact)
                 return False
             pose.x += math.cos(direction) * abs(distance)
             pose.y += math.sin(direction) * abs(distance)
@@ -336,13 +392,15 @@ class Environment3D:
         if callable(refresh):
             refresh()
 
-    def register_bumping(self, agent: Any, *, reason: str = "collision") -> None:
+    def register_bumping(self, agent: Any, *, reason: str = "collision", **contact: Any) -> None:
+        """Report a contact to the agent (software sensor or robot bumper)."""
         name = str(getattr(agent, "name", ""))
         self.bump_count[name] = self.bump_count.get(name, 0) + 1
+        self.last_contact[name] = dict(contact, reason=reason)
         middleman = getattr(agent, "middleman", None)
         detect = getattr(middleman, "detect_bump", None)
         if callable(detect):
-            detect(agent, reason=reason)
+            detect(agent, reason=reason, **contact)
 
     def remove_agent_from_game(self, agent: Any) -> None:
         identifier = id(agent)
@@ -516,8 +574,10 @@ class RosEnvironment3D(Environment3D):
                 heading = normalize_angle(pose.heading + rotation)
                 direction = heading if distance > 0 else heading + math.pi
                 if self.clearance(agent, direction, abs(distance)) + 1e-6 < abs(distance):
+                    # Software safeguard: the robot is never sent into a wall.
                     pose.heading = heading
-                    self.register_bumping(agent, reason="twin-collision")
+                    contact = self.contact_info(agent, direction, abs(distance))
+                    self.register_bumping(agent, reason="twin-collision", source="software", **contact)
                     return False
         self._pending[name] = (agent, rotation, distance)
         started = getattr(self.simulation, "external_motion_started", None)
@@ -542,7 +602,16 @@ class RosEnvironment3D(Environment3D):
                 if pose is not None:
                     pose.heading = normalize_angle(pose.heading + rotation)
                 if bumped:
-                    self.register_bumping(agent, reason="ros-bumper")
+                    # Hardware bumper; the twin names what was probably hit.
+                    contact = {"obstacle": "unknown", "wall": "none", "colour": "none", "side": "front"}
+                    if pose is not None:
+                        direction = pose.heading if distance >= 0 else pose.heading + math.pi
+                        contact = self.contact_info(agent, direction, abs(distance) + 0.3)
+                        free = self.clearance(agent, direction, abs(distance) + 0.3)
+                        if free + 1e-6 >= abs(distance) + 0.3:
+                            contact["obstacle"] = "unknown"
+                            contact["wall"] = "none"
+                    self.register_bumping(agent, reason="ros-bumper", source="bumper", **contact)
         finished = getattr(self.simulation, "external_motion_finished", None)
         if callable(finished):
             finished(name, success)

@@ -55,8 +55,10 @@ class Squirtle3DNoVisModuleAdapter:
         "awareness_imaginal": 0.20,
         "navigation_imaginal": 0.15,
         "safety_imaginal": 0.10,
+        "hazard_imaginal": 0.05,
     }
     MIN_ADAPTER_DELAY = 0.05
+    WALL_SENSE_RANGE = 0.35   # m gap to a wall that counts as "near"
 
     def __init__(self, _environment=None):
         self.agent_construct = None
@@ -74,6 +76,9 @@ class Squirtle3DNoVisModuleAdapter:
         self.ingroup_visible_before = False
         self.enemy_distance_before: float | None = None
         self.bumped = False
+        self.contact: dict[str, str] | None = None
+        self.contact_counter = 0
+        self.hazard_state: tuple[str, str, str, str] | None = None
         self.episode_counter = 0
         self.roam_heading: float | None = None
         self.roam_steps = 0
@@ -115,7 +120,17 @@ class Squirtle3DNoVisModuleAdapter:
             self._plan_search_estimate()
         elif production == "AWARE_avoid_lost_outgroup":
             self._plan_avoid_estimate()
-        elif production == "MOVE_safety_veto":
+        elif production in {
+            "HAZARD_wall_front_back_off",
+            "HAZARD_wall_rear_drive_on",
+            "HAZARD_agent_front_turn_left",
+            "HAZARD_agent_front_turn_right",
+            "HAZARD_agent_rear_drive_on",
+            "HAZARD_unknown_front_back_off",
+            "HAZARD_unknown_rear_drive_on",
+        }:
+            self._check_decided_action()
+        elif production in {"MOVE_safety_veto", "MOVE_wall_ahead_veto"}:
             self._plan_evade()
         elif production in {
             "MOVE_execute_forward",
@@ -127,8 +142,15 @@ class Squirtle3DNoVisModuleAdapter:
         elif production == "OUTCOME_inspect_motion":
             self._evaluate_motion()
 
-    def on_bump_detected(self, *, reason: str = "collision", **_kwargs) -> None:
+    def on_bump_detected(self, *, reason: str = "collision", **details) -> None:
+        """Contact from the hardware bumper or the software contact sensor."""
         self.bumped = True
+        self.contact = {
+            "obstacle": str(details.get("obstacle", "unknown")),
+            "wall": str(details.get("wall", "none")),
+            "side": str(details.get("side", "front")),
+            "source": str(details.get("source", "bumper" if "ros" in reason else "software")),
+        }
 
     # ------------------------------------------------------------------
     # IDENTITY: boolean group logic
@@ -165,6 +187,7 @@ class Squirtle3DNoVisModuleAdapter:
                 pokemon {getattr(agent, 'pokemon', 'Schiggy')}
             """,
         )
+        self._sense_walls()  # hazard_imaginal is always populated
         self._set_goal("SENSE", "scan", "none", "identity_ready")
 
     # ------------------------------------------------------------------
@@ -176,6 +199,7 @@ class Squirtle3DNoVisModuleAdapter:
         now = self._now()
         seen_tracks = self._update_tracks(detections, pose, now)
         self._decay_tracks(pose, now, seen_tracks)
+        self._sense_walls()
 
         if detections:
             # Salience: proximity, boosted for the hostile colour (threats
@@ -383,6 +407,18 @@ class Squirtle3DNoVisModuleAdapter:
             action = "forward"
         self._commit_plan(action, "escaped", error)
 
+    def _check_decided_action(self) -> None:
+        """ACT-R chose the action (goal focus) and reason (goal outcome)."""
+        buffer = pyactr_extension.get_goal(self.agent_construct)
+        chunk = next(iter(buffer), None) if buffer else None
+        action = str(getattr(chunk, "focus", "") or "").strip()
+        reason = str(getattr(chunk, "outcome", "") or "").strip()
+        if action not in {"forward", "backward", "turn_left", "turn_right"}:
+            action = "turn_left"
+        if reason not in {"cohesion", "escaped", "contact", "progress", "hazard"}:
+            reason = "progress"
+        self._commit_plan(action, reason, 0.0)
+
     def _plan_explore(self) -> None:
         pose = self._pose()
         ingroup = self._ingroup_centroid()
@@ -520,6 +556,7 @@ class Squirtle3DNoVisModuleAdapter:
         enemy_now = min(enemies) if enemies else None
         if self.bumped:
             outcome = "collision"
+            self._register_contact()
         elif self.plan_reason == "escaped" and (
             enemy_now is None
             or (self.enemy_distance_before is not None and enemy_now > self.enemy_distance_before)
@@ -548,6 +585,74 @@ class Squirtle3DNoVisModuleAdapter:
             ),
         )
         self._set_goal("EVALUATE", "feedback", self.plan_reason, outcome)
+
+    # ------------------------------------------------------------------
+    # HAZARD: wall / contact awareness
+    # ------------------------------------------------------------------
+    def _sense_walls(self) -> None:
+        """Software wall sensing → ``hazard_imaginal`` (near / clear).
+
+        ``ahead blocked`` means a wall is sensed in front within
+        WALL_SENSE_RANGE; the MOVE productions then veto a forward step.
+        """
+        environment = self._environment()
+        sense = getattr(environment, "nearest_wall", None)
+        near = sense(self.agent_construct, self.WALL_SENSE_RANGE) if callable(sense) else None
+        if near is None:
+            state = ("clear", "none", "none", "free")
+        else:
+            ahead = "blocked" if near["side"] == "front" else "free"
+            state = ("near", str(near["wall"]), str(near["side"]), ahead)
+        if state == self.hazard_state:
+            return
+        self.hazard_state = state
+        status, wall, side, ahead = state
+        self._write_imaginal(
+            "hazard_imaginal",
+            f"""
+                isa hazard
+                status {status}
+                obstacle {"wall" if status == "near" else "none"}
+                wall {wall}
+                side {side}
+                ahead {ahead}
+                source software
+            """,
+        )
+
+    def _register_contact(self) -> None:
+        """Store the contact episodically and make it the current hazard."""
+        contact = self.contact or {"obstacle": "unknown", "wall": "none", "side": "front", "source": "software"}
+        self.contact_counter += 1
+        contact_id = f"contact_{self.contact_counter % self.EPISODE_RING}"
+        self._upsert_memory(
+            "wall_contact",
+            contact_id,
+            actr.chunkstring(
+                string=f"""
+                    isa wall_contact
+                    contact_id {contact_id}
+                    obstacle {contact['obstacle']}
+                    wall {contact['wall']}
+                    side {contact['side']}
+                    source {contact['source']}
+                """
+            ),
+        )
+        self.hazard_state = ("contact", contact["wall"], contact["side"], "blocked" if contact["side"] == "front" else "free")
+        self._write_imaginal(
+            "hazard_imaginal",
+            f"""
+                isa hazard
+                status contact
+                obstacle {contact['obstacle']}
+                wall {contact['wall']}
+                side {contact['side']}
+                ahead {self.hazard_state[3]}
+                source {contact['source']}
+            """,
+        )
+        self.contact = None
 
     # ------------------------------------------------------------------
     # Helpers

@@ -248,11 +248,17 @@ pyactr details: the bundled vision module is patched for relative constraints (`
 - **Situational awareness:** every seen agent becomes a track (`agent_track` chunk). After losing sight, its position is extrapolated with damped velocity and its confidence decays. If the in-group is not visible, `AWARE` recalls the most relevant lost track and searches for it; vague estimates are dropped.
 - Group roaming keeps a random roam heading for a few steps.
 
-The State Graph (Agent Analysis) shows 38 goal states and 86 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In 60,000-event runs with 4 agents, same-colour partners usually end up about 0.7–0.9 m apart and hostile pairs 2.4–4 m apart.
+The State Graph (Agent Analysis) shows 39 goal states and 104 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In 60,000-event runs with 4 agents, same-colour partners usually end up about 0.7–0.9 m apart and hostile pairs 2.4–4 m apart.
+
+**Wall and contact awareness (both 3D agents).** Contacts reach the model in two ways. On the TurtleBot the hardware bumper (`hazard_detection`) reports them. In the simulation, and as an extra safeguard in real life, a software contact sensor in the arena checks every drive before it happens: a blocked drive is never executed and is reported as a contact. Each contact says what was hit (`wall` with north/south/east/west, `agent`, or `unknown`), on which side (`front` when driving forward, `rear` when reversing) and where it came from (`bumper` or `software`). For a hardware bump the digital twin names the probable obstacle.
+
+- The adapter writes the contact into `hazard_imaginal` (`isa hazard status contact …`) and stores it as a `wall_contact` chunk in declarative memory.
+- `EVALUATE_punish_collision` hands over to the `HAZARD` phase, where productions pick the recovery: `HAZARD_wall_front_back_off`, `HAZARD_wall_rear_drive_on`, `HAZARD_agent_front_turn_left/right` and so on.
+- Between contacts, software wall sensing keeps `hazard_imaginal` current (`status near`, `wall`, egocentric `side`, `ahead blocked/free`, within 0.35 m). `MOVE_wall_ahead_veto` stops a forward step towards a sensed wall, and `MOVE_wall_ahead_turn_ok` still allows turning there.
 
 ### 3DSquirtleNoVisModule
 
-`agents/3DSquirtleNoVisModule.py` + `agents/3DSquirtleNoVisModuleAdapter.py` is the earlier variant **without** the pyactr visual module, kept for comparison. Its adapter reads the camera detections (colour, bearing, distance) directly from the environment, writes them into `perception_imaginal` and performs the relation tests, salience and steering arithmetic itself; the productions only sequence the goal phases and retrieve group membership. State Graph: 22 goal states, 43 transitions, no dead ends. Both variants can run together in the same arena (labels `#n` and `NoVis #n`).
+`agents/3DSquirtleNoVisModule.py` + `agents/3DSquirtleNoVisModuleAdapter.py` is the earlier variant **without** the pyactr visual module, kept for comparison. Its adapter reads the camera detections (colour, bearing, distance) directly from the environment, writes them into `perception_imaginal` and performs the relation tests, salience and steering arithmetic itself; the productions only sequence the goal phases and retrieve group membership. State Graph: 24 goal states, 61 transitions, no dead ends. Both variants can run together in the same arena (labels `#n` and `NoVis #n`).
 
 ## Agent Inspector
 

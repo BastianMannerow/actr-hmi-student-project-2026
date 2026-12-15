@@ -26,6 +26,7 @@ purpose-specific imaginal buffers hold the intermediate representations:
 * ``awareness_imaginal``    – estimate of an agent that is out of sight
 * ``navigation_imaginal``   – the motor plan (action, reason, heading band)
 * ``safety_imaginal``       – collision assessment of the planned action
+* ``hazard_imaginal``       – wall/contact awareness (bumper or software sensor)
 
 The adapter (``3DSquirtleAdapter.py``) only does what ACT-R cannot do
 symbolically: the group table at start-up, the arithmetic of the track
@@ -54,6 +55,7 @@ class Squirtle3D:
     PHASE_MOVE = "MOVE"
     PHASE_OUTCOME = "OUTCOME"
     PHASE_EVALUATE = "EVALUATE"
+    PHASE_HAZARD = "HAZARD"
 
     # Visual geometry of the camera frame (see Environment3D.visual_frame):
     # screen_x = 320 - 6.4 px per degree of bearing, screen_y = distance in cm.
@@ -76,6 +78,7 @@ class Squirtle3D:
         "awareness_imaginal": 0.20,
         "navigation_imaginal": 0.15,
         "safety_imaginal": 0.10,
+        "hazard_imaginal": 0.05,
     }
 
     def __init__(self, environ):
@@ -132,6 +135,7 @@ class Squirtle3D:
         self._add_decision_productions(model)
         self._add_movement_productions(model)
         self._add_evaluation_productions(model)
+        self._add_hazard_productions(model)
         return model
 
     @staticmethod
@@ -159,6 +163,10 @@ class Squirtle3D:
         )
         actr.chunktype("motor_plan", "action reason heading_band")
         actr.chunktype("safety_check", "risk clearance_band")
+        # Wall/contact awareness: the current hazard situation (imaginal)
+        # and every contact as an episodic chunk in declarative memory.
+        actr.chunktype("hazard", "status obstacle wall side ahead source")
+        actr.chunktype("wall_contact", "contact_id obstacle wall side source")
 
     @staticmethod
     def _seed_semantic_memory(model) -> None:
@@ -832,6 +840,8 @@ class Squirtle3D:
     # MOVE: safety veto, then one manual action
     # ------------------------------------------------------------------
     def _add_movement_productions(self, model) -> None:
+        # Wall awareness gates the step: hazard_imaginal says whether a wall
+        # is sensed right ahead (software wall sensing, see the adapter).
         model.productionstring(
             name=f"{self.PHASE_MOVE}_safety_clear",
             string=f"""
@@ -844,6 +854,9 @@ class Squirtle3D:
                 =safety_imaginal>
                 isa safety_check
                 risk low
+                =hazard_imaginal>
+                isa hazard
+                ahead free
                 ==>
                 =g>
                 isa arena_goal
@@ -851,6 +864,60 @@ class Squirtle3D:
                 state ready
                 focus =focus
                 outcome =outcome
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_MOVE}_wall_ahead_turn_ok",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state check_safety
+                focus =focus
+                outcome =outcome
+                =safety_imaginal>
+                isa safety_check
+                risk low
+                =hazard_imaginal>
+                isa hazard
+                ahead blocked
+                =navigation_imaginal>
+                isa motor_plan
+                action ~forward
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state ready
+                focus =focus
+                outcome =outcome
+            """,
+        )
+        model.productionstring(
+            name=f"{self.PHASE_MOVE}_wall_ahead_veto",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_MOVE}
+                state check_safety
+                focus =focus
+                outcome =outcome
+                =safety_imaginal>
+                isa safety_check
+                risk low
+                =hazard_imaginal>
+                isa hazard
+                ahead blocked
+                =navigation_imaginal>
+                isa motor_plan
+                action forward
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_NAVIGATE}
+                state adapter_evade
+                focus =focus
+                outcome wall_ahead
             """,
         )
         model.productionstring(
@@ -952,13 +1019,82 @@ class Squirtle3D:
                     ==>
                     =g>
                     isa arena_goal
-                    phase {self.PHASE_SENSE}
-                    state scan
+                    phase {self.PHASE_HAZARD if outcome == "collision" else self.PHASE_SENSE}
+                    state {"appraise" if outcome == "collision" else "scan"}
                     focus none
                     outcome {outcome}
                 """,
                 reward=reward,
             )
+
+    # ------------------------------------------------------------------
+    # HAZARD: situational awareness of contacts (bumper or software sensor)
+    # ------------------------------------------------------------------
+    def _add_hazard_productions(self, model) -> None:
+        """React to a contact that the adapter wrote into ``hazard_imaginal``.
+
+        On the TurtleBot the contact comes from the hardware bumper; in the
+        simulation (and as a safeguard in real life) a software contact
+        sensor reports it. ``obstacle`` is wall/agent/unknown, ``side`` is
+        front (driving forward) or rear (reversing). Every contact is also
+        stored as a ``wall_contact`` chunk in declarative memory.
+        """
+        recoveries = (
+            # name, obstacle, side, action
+            ("wall_front_back_off", "wall", "front", "backward"),
+            ("wall_rear_drive_on", "wall", "rear", "forward"),
+            ("agent_front_turn_left", "agent", "front", "turn_left"),
+            ("agent_front_turn_right", "agent", "front", "turn_right"),
+            ("agent_rear_drive_on", "agent", "rear", "forward"),
+            ("unknown_front_back_off", "unknown", "front", "backward"),
+            ("unknown_rear_drive_on", "unknown", "rear", "forward"),
+        )
+        for name, obstacle, side, action in recoveries:
+            model.productionstring(
+                name=f"{self.PHASE_HAZARD}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_HAZARD}
+                    state appraise
+                    focus =focus
+                    outcome =outcome
+                    =hazard_imaginal>
+                    isa hazard
+                    status contact
+                    obstacle {obstacle}
+                    side {side}
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_NAVIGATE}
+                    state adapter_safety
+                    focus {action}
+                    outcome hazard
+                """,
+            )
+        # Contact already resolved (e.g. the robot drove back itself).
+        model.productionstring(
+            name=f"{self.PHASE_HAZARD}_no_contact",
+            string=f"""
+                =g>
+                isa arena_goal
+                phase {self.PHASE_HAZARD}
+                state appraise
+                focus =focus
+                outcome =outcome
+                =hazard_imaginal>
+                isa hazard
+                status ~contact
+                ==>
+                =g>
+                isa arena_goal
+                phase {self.PHASE_SENSE}
+                state scan
+                focus none
+                outcome none
+            """,
+        )
 
     # ------------------------------------------------------------------
     @staticmethod

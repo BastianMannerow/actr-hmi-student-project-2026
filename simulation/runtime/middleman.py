@@ -149,10 +149,10 @@ class Middleman:
             return str(element.symbol)
         return None
 
-    def detect_bump(self, agent: AgentConstruct, *, reason: str = "obstacle") -> None:
+    def detect_bump(self, agent: AgentConstruct, *, reason: str = "obstacle", **details: Any) -> None:
         adapter = getattr(agent, "actr_adapter", None)
         callback = getattr(adapter, "on_bump_detected", None)
         if callable(callback):
-            callback(reason=reason)
+            callback(reason=reason, **details)
         if self.print_middleman:
             print(f"{agent.name}: bump detected ({reason})")

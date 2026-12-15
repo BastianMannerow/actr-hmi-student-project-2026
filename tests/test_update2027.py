@@ -58,6 +58,52 @@ class ArenaTest(unittest.TestCase):
         self.assertFalse(moved)
         self.assertAlmostEqual(self.env.pose_of(agent).x, 0.25)
 
+    def test_contact_sensor_reports_wall_and_side(self):
+        agent = self.agents[0]
+        received = []
+        agent.middleman = SimpleNamespace(detect_bump=lambda _a, **kw: received.append(kw))
+        self.env.poses[id(agent)] = Pose3D(0.25, 3.0, math.pi)  # facing the west wall
+        self.assertFalse(self.env.apply_primitive(agent, 0.0, 0.3))
+        self.assertEqual(received[-1]["obstacle"], "wall")
+        self.assertEqual(received[-1]["wall"], "west")
+        self.assertEqual(received[-1]["side"], "front")
+        self.assertEqual(received[-1]["source"], "software")
+        # Reversing into the wall is a rear contact.
+        self.env.poses[id(agent)] = Pose3D(0.25, 3.0, 0.0)
+        self.env.apply_primitive(agent, 0.0, -0.3)
+        self.assertEqual(received[-1]["side"], "rear")
+        near = self.env.nearest_wall(agent, 0.35)
+        self.assertEqual((near["wall"], near["side"]), ("west", "rear"))
+        self.env.poses[id(agent)] = Pose3D(3.0, 3.0, 0.0)
+        self.assertIsNone(self.env.nearest_wall(agent, 0.35))
+
+    def test_contact_sensor_reports_agent(self):
+        a, b = self.agents[0], self.agents[1]
+        received = []
+        a.middleman = SimpleNamespace(detect_bump=lambda _a, **kw: received.append(kw))
+        self.env.poses[id(a)] = Pose3D(2.0, 3.0, 0.0)
+        self.env.poses[id(b)] = Pose3D(2.45, 3.0, 0.0)
+        self.assertFalse(self.env.apply_primitive(a, 0.0, 0.3))
+        self.assertEqual(received[-1]["obstacle"], "agent")
+
+    def test_robot_bumper_becomes_contact(self):
+        from simulation.world.space3d import RosEnvironment3D
+
+        received = []
+        agents = _agents(2)
+        agents[0].middleman = SimpleNamespace(detect_bump=lambda _a, **kw: received.append(kw))
+        simulation = SimpleNamespace(agent_list=agents)
+        env = RosEnvironment3D(agents, simulation=simulation, ros_config=SimpleNamespace(dry_run=True))
+        try:
+            env.poses[id(agents[0])] = Pose3D(5.6, 3.0, 0.0)  # east wall right ahead
+            env._pending["A1"] = (agents[0], 0.0, 0.3)
+            env._finished("A1", False, True)
+            self.assertEqual(received[-1]["source"], "bumper")
+            self.assertEqual(received[-1]["obstacle"], "wall")
+            self.assertEqual(received[-1]["wall"], "east")
+        finally:
+            env.close()
+
     def test_detection_respects_field_of_view(self):
         env = Environment3D(_agents(2), settings=ArenaSettings(distance_noise=0.0, bearing_noise=0.0))
         a, b = env.agents()
@@ -197,6 +243,36 @@ class Squirtle3DTest(unittest.TestCase):
         for phase in ("IDENTITY", "SENSE", "DECIDE", "MOVE"):
             self.assertGreater(fired[phase], 0, phase)
         self.assertIsNone(simulation.last_error)
+
+    def test_contacts_drive_hazard_productions(self):
+        for kind in ("3DSquirtle", "3DSquirtleNoVisModule"):
+            simulation = Simulation(Tracer())
+            simulation.start_simulation(
+                SimulationConfig(
+                    virtual_level="space3d",
+                    human_agent_enabled=False,
+                    agent_type_config={kind: AgentTypeConfig(count=2, print_agent_actions=False)},
+                )
+            )
+            # Blind the predictive safety check so the agents really bump.
+            for agent in simulation.spatial_agents:
+                agent.actr_adapter._clearance = lambda *args, **kwargs: 99.0
+            environment = simulation.middleman.experiment_environment
+            environment.nearest_wall = lambda *args, **kwargs: None
+            first = simulation.spatial_agents[0]
+            environment.poses[id(first)] = Pose3D(0.3, 3.0, math.pi)  # facing the west wall
+            hazard = []
+            for step in range(80000):
+                simulation._execute_next_event(notify=False)
+                if step % 2000 == 1999:
+                    hazard = [
+                        record for record in simulation.interceptor.iter_all_records()
+                        if "RULE FIRED: HAZARD_" in str(record.get("event", ""))
+                    ]
+                    if hazard:
+                        break
+            self.assertTrue(hazard, kind)
+            self.assertIsNone(simulation.last_error)
 
     def test_human_agent_rejected_in_3d(self):
         config = SimulationConfig(virtual_level="space3d", human_agent_enabled=True)
