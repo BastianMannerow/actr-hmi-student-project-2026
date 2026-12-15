@@ -187,7 +187,25 @@ class SimulationConfigView(QFrame):
             group,
         )
         self.ros_dry_run_check.setChecked(ros.dry_run)
+        self.ros_domain_spin = QSpinBox(group)
+        self.ros_domain_spin.setRange(-1, 232)
+        self.ros_domain_spin.setSpecialValueText("from shell (ROS_DOMAIN_ID)")
+        self.ros_domain_spin.setValue(ros.domain_id)
+        self.ros_discovery_edit = QLineEdit(ros.discovery_server, group)
+        self.ros_discovery_edit.setPlaceholderText(
+            "empty = simple discovery / shell value; e.g. 192.168.0.42:11811 (RPi4)"
+        )
+        self.ros_super_client_check = QCheckBox(
+            "Super client (see all robots' topics via the discovery server)", group
+        )
+        self.ros_super_client_check.setChecked(ros.super_client)
+        self.ros_rmw_edit = QLineEdit(ros.rmw_implementation, group)
+        self.ros_rmw_edit.setPlaceholderText("empty = shell value (rmw_fastrtps_cpp with a discovery server)")
         form.addRow(self.ros_dry_run_check)
+        form.addRow("ROS domain ID", self.ros_domain_spin)
+        form.addRow("Discovery server", self.ros_discovery_edit)
+        form.addRow(self.ros_super_client_check)
+        form.addRow("RMW implementation", self.ros_rmw_edit)
         form.addRow("Control interface", self.ros_interface_combo)
         form.addRow("Namespace template", self.ros_namespace_edit)
         form.addRow("Velocity topic", self.ros_cmd_vel_edit)
@@ -387,6 +405,10 @@ class SimulationConfigView(QFrame):
                 return_on_bump=self.ros_return_check.isChecked(),
                 dry_run=self.ros_dry_run_check.isChecked(),
                 settle_time_s=self.ros_settle_spin.value(),
+                domain_id=self.ros_domain_spin.value(),
+                discovery_server=self.ros_discovery_edit.text().strip(),
+                super_client=self.ros_super_client_check.isChecked(),
+                rmw_implementation=self.ros_rmw_edit.text().strip(),
             ),
             custom_level=normalize_custom_level(self.custom_level),
             human_agent_enabled=self.human_enabled_check.isChecked(),
@@ -427,6 +449,10 @@ class SimulationConfigView(QFrame):
         self.ros_return_check.setChecked(config.ros.return_on_bump)
         self.ros_dry_run_check.setChecked(config.ros.dry_run)
         self.ros_settle_spin.setValue(config.ros.settle_time_s)
+        self.ros_domain_spin.setValue(config.ros.domain_id)
+        self.ros_discovery_edit.setText(config.ros.discovery_server)
+        self.ros_super_client_check.setChecked(config.ros.super_client)
+        self.ros_rmw_edit.setText(config.ros.rmw_implementation)
         self.custom_level = normalize_custom_level(config.custom_level)
         self.human_enabled_check.setChecked(config.human_agent_enabled)
         self.human_name_edit.setText(config.human_agent_name)

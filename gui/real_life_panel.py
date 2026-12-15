@@ -45,6 +45,7 @@ class RealLifeRobotPanel(QFrame):
     COLUMNS = (
         "Agent",
         "Robot",
+        "Link",
         "Phase",
         "Command",
         "ACT-R hold",
@@ -109,6 +110,7 @@ class RealLifeRobotPanel(QFrame):
             values = (
                 str(row.get("agent", "")),
                 str(row.get("namespace", "")),
+                _link_text(row, dry=bool(dry)),
                 phase if phase == "idle" else f"{phase} ({float(row.get('phase_seconds', 0.0)):.1f}s)",
                 str(row.get("last_command", "")),
                 f"waiting {float(hold['elapsed']):.1f}s" if hold else "thinking",
@@ -127,6 +129,19 @@ class RealLifeRobotPanel(QFrame):
                 if item.text() != value:
                     item.setText(value)
                 if column == 2:
+                    item.setForeground(QColor("#4ade80" if value.startswith("odom ok") or value == "simulated" else "#f87171"))
+                if column == 3:
                     item.setForeground(QColor(_PHASE_COLORS.get(phase, "#e5e7eb")))
             if row.get("last_error"):
-                self.table.item(index, 3).setToolTip(str(row["last_error"]))
+                self.table.item(index, 4).setToolTip(str(row["last_error"]))
+
+
+def _link_text(row: dict[str, Any], *, dry: bool) -> str:
+    """Odometry age shows whether the robot is reachable over ROS 2."""
+    if dry:
+        return "simulated"
+    age = row.get("odom_age_s")
+    if age is None:
+        return "no odom yet (domain/discovery?)"
+    age = float(age)
+    return f"odom ok ({age:.1f}s)" if age < 2.0 else f"odom stale {age:.0f}s"

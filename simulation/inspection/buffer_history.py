@@ -7,9 +7,19 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any, Iterable, Mapping
 
+from simulation.runtime.history_spool import HistorySpool
+
 
 class BufferHistoryRecorder:
-    """Capture a structured entry whenever an agent buffer changes."""
+    """Capture a structured entry whenever an agent buffer changes.
+
+    Each buffer keeps at most ``memory_limit`` changes in RAM; older entries
+    are moved to a compressed disk spool by :meth:`compact` and are merged
+    back by :meth:`all_histories` for complete exports.
+    """
+
+    memory_limit = 3_000
+    memory_keep = 2_000
 
     _DIAGNOSTIC_ATTRIBUTES = (
         "activation",
@@ -30,11 +40,31 @@ class BufferHistoryRecorder:
         )
         self._latest: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         self._sequence = 0
+        self._spool = HistorySpool("buffers")
 
     def clear(self) -> None:
         self._history.clear()
         self._latest.clear()
         self._sequence = 0
+        self._spool.clear()
+
+    @property
+    def archived_count(self) -> int:
+        return self._spool.count
+
+    def compact(self) -> int:
+        """Spool old changes of every over-full buffer; return moved count."""
+        moved = 0
+        for agent_name, buffers in self._history.items():
+            for buffer_name, entries in list(buffers.items()):
+                if len(entries) <= self.memory_limit:
+                    continue
+                cut = len(entries) - self.memory_keep
+                self._spool.append(entries[:cut])
+                # Replace the list so GUI views notice the trimmed history.
+                buffers[buffer_name] = entries[cut:]
+                moved += cut
+        return moved
 
     def capture_agent(
         self,
@@ -158,13 +188,16 @@ class BufferHistoryRecorder:
     def all_histories(
         self,
     ) -> dict[str, dict[str, list[dict[str, Any]]]]:
-        return {
-            agent: {
-                buffer_name: list(entries)
-                for buffer_name, entries in buffers.items()
-            }
-            for agent, buffers in self._history.items()
-        }
+        """Complete histories including spooled entries (for exports)."""
+        result: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for entry in self._spool:
+            result[str(entry.get("agent_name"))][str(entry.get("buffer_name"))].append(entry)
+        for agent, buffers in self._history.items():
+            for buffer_name, entries in buffers.items():
+                result[agent][buffer_name].extend(entries)
+        return {agent: dict(buffers) for agent, buffers in result.items()}
 
     @staticmethod
     def discover_buffers(agent: Any) -> dict[str, Any]:
