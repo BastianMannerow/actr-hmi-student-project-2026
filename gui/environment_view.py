@@ -104,6 +104,7 @@ class EnvironmentView(QFrame):
         self.robot_panel = RealLifeRobotPanel(self)
         self.robot_panel.setVisible(False)
         layout.addWidget(self.robot_panel)
+        self._restore_view_toggles()
         self.grid_legend = self._build_legend()
         self.arena_legend = self._build_arena_legend()
         self.arena_legend.setVisible(False)
@@ -137,6 +138,26 @@ class EnvironmentView(QFrame):
         row.addWidget(hint)
         row.addStretch(1)
         return legend
+
+    _VIEW_TOGGLES = ("animation_toggle", "heat_toggle", "fov_toggle", "trail_toggle")
+
+    def _restore_view_toggles(self) -> None:
+        """Remember the view options (fire animation, heat, FOV, trails)."""
+        from PyQt6.QtCore import QSettings
+
+        settings = QSettings()
+        for attribute in self._VIEW_TOGGLES:
+            toggle = getattr(self, attribute)
+            key = f"environment_view/{attribute}"
+            stored = settings.value(key, None)
+            if stored is not None:
+                toggle.setChecked(str(stored).lower() in {"true", "1"})
+
+            def remember(checked: bool, key: str = key) -> None:
+                store = QSettings()
+                store.setValue(key, bool(checked))
+
+            toggle.toggled.connect(remember)
 
     def _set_fov(self, enabled: bool) -> None:
         self.arena_canvas.show_fov = enabled

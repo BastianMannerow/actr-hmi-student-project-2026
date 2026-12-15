@@ -184,6 +184,35 @@ class VisualModuleTest(unittest.TestCase):
         self.assertEqual((int(found.screen_x.values), int(found.screen_y.values)), (150, 120))
 
 
+class SettingsPersistenceTest(unittest.TestCase):
+    def test_last_settings_survive_restart_including_disabled_agents(self):
+        import tempfile
+        from PyQt6.QtCore import QCoreApplication, QSettings
+        from simulation.config.settings_store import SimulationSettingsStore
+
+        QCoreApplication.setOrganizationName("actr-test")
+        QCoreApplication.setApplicationName("persistence-test")
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, tempfile.mkdtemp())
+        config = SimulationConfig(
+            virtual_level="space3d",
+            human_agent_enabled=False,
+            speed_factor=50.0,
+            execution_mode="automatic",
+            agent_type_config={
+                "3DSquirtle": AgentTypeConfig(count=0),
+                "3DSquirtleNoVisModule": AgentTypeConfig(count=8, print_agent_actions=False),
+            },
+        )
+        SimulationSettingsStore().save(config)
+        restored = SimulationSettingsStore().load()
+        self.assertEqual(restored.virtual_level, "space3d")
+        self.assertEqual(restored.speed_factor, 50.0)
+        self.assertEqual(restored.execution_mode, "automatic")
+        self.assertEqual(restored.agent_type_config["3DSquirtle"].count, 0)
+        self.assertEqual(restored.agent_type_config["3DSquirtleNoVisModule"].count, 8)
+
+
 class CameraDetectionTest(unittest.TestCase):
     def test_marker_bearing_and_distance(self):
         image = np.zeros((240, 320, 3), dtype=np.uint8)

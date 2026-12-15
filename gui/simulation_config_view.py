@@ -449,7 +449,8 @@ class SimulationConfigView(QFrame):
                     print_agent_actions=row.print_actions.isChecked(),
                 )
                 for name, row in self._agent_rows.items()
-                if row.info.model_available and row.info.adapter_error is None and row.count.value() > 0
+                # Disabled types (count 0) are kept so the choice survives a restart.
+                if row.info.model_available and row.info.adapter_error is None
             },
         )
         config.validate()
