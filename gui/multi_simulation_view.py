@@ -210,8 +210,9 @@ class SimulationSettingsDialog(QDialog):
         self.ros_group.setVisible(ros_mode)
         self.virtual_level_combo.setEnabled(True)
         level = str(self.virtual_level_combo.currentData())
-        height, width = level_dimensions(level)
-        self.matrix_size_label.setText(f"{width} × {height} (defined by Level Builder)")
+        height, width = level_dimensions(level, self._source.custom_level)
+        source = "Level Editor" if level == "custom_grid" else "Level Builder"
+        self.matrix_size_label.setText(f"{width} × {height} (defined by {source})")
         action_mode = self.ros_interface.currentData() == "irobot_actions"
         self.ros_cmd_vel.setEnabled(not action_mode)
         self.ros_drive_action.setEnabled(action_mode)
@@ -243,7 +244,13 @@ class SimulationSettingsDialog(QDialog):
                 angular_speed=self.ros_angular.value(),
                 cell_size_m=self.ros_cell.value(),
                 command_timeout_s=self.ros_timeout.value(),
+                initial_heading=self._source.ros.initial_heading,
+                turn_strategy=self._source.ros.turn_strategy,
+                return_on_bump=self._source.ros.return_on_bump,
+                dry_run=self._source.ros.dry_run,
+                settle_time_s=self._source.ros.settle_time_s,
             ),
+            custom_level=self._source.custom_level,
             human_agent_enabled=False,
             agent_type_config={
                 name: AgentTypeConfig(

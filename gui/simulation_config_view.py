@@ -26,9 +26,12 @@ from PyQt6.QtWidgets import (
 from simulation.config.models import (
     AgentTypeConfig,
     ENVIRONMENT_MODES,
+    ROBOT_HEADINGS,
     RosConfig,
     SimulationConfig,
+    TURN_STRATEGIES,
     VIRTUAL_LEVELS,
+    normalize_custom_level,
 )
 from simulation.discovery.agent_discovery import AgentDiscovery, AgentTypeInfo
 from simulation.world.level_builder import level_dimensions
@@ -45,6 +48,8 @@ class _AgentRow:
 class SimulationConfigView(QFrame):
     agents_changed = pyqtSignal()
     reset_requested = pyqtSignal()
+    environment_mode_changed = pyqtSignal(str)
+    level_changed = pyqtSignal(str)
 
     def __init__(self, initial_config: SimulationConfig, parent=None) -> None:
         super().__init__(parent)
@@ -52,6 +57,7 @@ class SimulationConfigView(QFrame):
         self.discovery = AgentDiscovery()
         self._agent_rows: dict[str, _AgentRow] = {}
         self._current_config = initial_config
+        self.custom_level = normalize_custom_level(initial_config.custom_level)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 14, 14, 14)
@@ -115,7 +121,7 @@ class SimulationConfigView(QFrame):
             max(0, self.virtual_level_combo.findData(self._current_config.virtual_level))
         )
         self.virtual_level_combo.currentIndexChanged.connect(self._virtual_level_changed)
-        form.addRow("Level / ROS shadow map", self.virtual_level_combo)
+        form.addRow("Level / real-life shadow map", self.virtual_level_combo)
 
         self.matrix_size_label = QLabel(group)
         self.matrix_size_label.setObjectName("muted")
@@ -158,6 +164,30 @@ class SimulationConfigView(QFrame):
         self.ros_angular_spin = self._double_spin(0.05, 6.0, ros.angular_speed, 3)
         self.ros_cell_size_spin = self._double_spin(0.01, 10.0, ros.cell_size_m, 3)
         self.ros_timeout_spin = self._double_spin(0.1, 120.0, ros.command_timeout_s, 1)
+        self.ros_heading_combo = QComboBox(group)
+        for label, value in ROBOT_HEADINGS:
+            self.ros_heading_combo.addItem(label, value)
+        self.ros_heading_combo.setCurrentIndex(
+            max(0, self.ros_heading_combo.findData(ros.initial_heading))
+        )
+        self.ros_turn_combo = QComboBox(group)
+        for label, value in TURN_STRATEGIES:
+            self.ros_turn_combo.addItem(label, value)
+        self.ros_turn_combo.setCurrentIndex(
+            max(0, self.ros_turn_combo.findData(ros.turn_strategy))
+        )
+        self.ros_return_check = QCheckBox(
+            "After a bumper hit, reverse to the start cell before reporting the bump",
+            group,
+        )
+        self.ros_return_check.setChecked(ros.return_on_bump)
+        self.ros_settle_spin = self._double_spin(0.0, 10.0, ros.settle_time_s, 2)
+        self.ros_dry_run_check = QCheckBox(
+            "Dry run: simulate robot timing without ROS (for testing the pacing)",
+            group,
+        )
+        self.ros_dry_run_check.setChecked(ros.dry_run)
+        form.addRow(self.ros_dry_run_check)
         form.addRow("Control interface", self.ros_interface_combo)
         form.addRow("Namespace template", self.ros_namespace_edit)
         form.addRow("Velocity topic", self.ros_cmd_vel_edit)
@@ -170,8 +200,15 @@ class SimulationConfigView(QFrame):
         form.addRow("Angular speed (rad/s)", self.ros_angular_spin)
         form.addRow("Grid cell size (m)", self.ros_cell_size_spin)
         form.addRow("Command timeout (s)", self.ros_timeout_spin)
+        form.addRow("Robot start heading", self.ros_heading_combo)
+        form.addRow("Turning", self.ros_turn_combo)
+        form.addRow("Settle time after a move (s)", self.ros_settle_spin)
+        form.addRow(self.ros_return_check)
         note = QLabel(
-            "ROS mode uses the repository-compatible iRobot Create actions by default, with generic cmd_vel as an alternative. The selected level remains active as the GUI/perception shadow map."
+            "Agent 1 drives tb1, agent 2 drives tb2, … (namespace template). Each agent "
+            "waits while its robot turns, drives and settles; the digital twin is "
+            "updated only after the robot has arrived, and the speed is capped at "
+            "Realtime. The selected level remains the GUI/perception shadow map."
         )
         note.setWordWrap(True)
         note.setObjectName("muted")
@@ -220,14 +257,16 @@ class SimulationConfigView(QFrame):
             self._current_config.experimental_pyactr_performance_boost
         )
         self.experimental_pyactr_boost_check.setToolTip(
-            "Activates reversible overrides from pyactr_overrides only for the next simulation. "
-            "The default pyactr implementation remains active when this toggle is off."
+            "On by default. Activates reversible overrides from pyactr_overrides for the next "
+            "simulation (cached chunk parser, indexed retrieval, goal-state prefilter). "
+            "If they cannot be applied, the run falls back to plain pyactr automatically."
         )
         form.addRow(self.experimental_pyactr_boost_check)
         return group
 
     def _environment_mode_changed(self) -> None:
         ros_mode = self.environment_mode_combo.currentData() == "ros"
+        self.environment_mode_changed.emit(str(self.environment_mode_combo.currentData()))
         self.ros_group.setVisible(ros_mode)
         self.virtual_level_combo.setEnabled(True)
         self._virtual_level_changed()
@@ -236,10 +275,26 @@ class SimulationConfigView(QFrame):
             self.human_enabled_check.setChecked(False)
         self._ros_interface_changed()
 
+    def set_environment_mode(self, mode: str) -> None:
+        index = self.environment_mode_combo.findData(mode)
+        if index >= 0 and index != self.environment_mode_combo.currentIndex():
+            self.environment_mode_combo.setCurrentIndex(index)
+
+    def set_virtual_level(self, level: str) -> None:
+        index = self.virtual_level_combo.findData(level)
+        if index >= 0 and index != self.virtual_level_combo.currentIndex():
+            self.virtual_level_combo.setCurrentIndex(index)
+
+    def set_custom_level(self, layout: dict) -> None:
+        self.custom_level = normalize_custom_level(layout)
+        self._virtual_level_changed()
+
     def _virtual_level_changed(self) -> None:
         level = str(self.virtual_level_combo.currentData())
-        height, width = level_dimensions(level)
-        self.matrix_size_label.setText(f"{width} × {height} (defined by Level Builder)")
+        height, width = level_dimensions(level, self.custom_level)
+        source = "Level Editor" if level == "custom_grid" else "Level Builder"
+        self.matrix_size_label.setText(f"{width} × {height} (defined by {source})")
+        self.level_changed.emit(level)
 
     def refresh_agent_types(self) -> None:
         previous = {
@@ -327,7 +382,13 @@ class SimulationConfigView(QFrame):
                 angular_speed=self.ros_angular_spin.value(),
                 cell_size_m=self.ros_cell_size_spin.value(),
                 command_timeout_s=self.ros_timeout_spin.value(),
+                initial_heading=str(self.ros_heading_combo.currentData()),
+                turn_strategy=str(self.ros_turn_combo.currentData()),
+                return_on_bump=self.ros_return_check.isChecked(),
+                dry_run=self.ros_dry_run_check.isChecked(),
+                settle_time_s=self.ros_settle_spin.value(),
             ),
+            custom_level=normalize_custom_level(self.custom_level),
             human_agent_enabled=self.human_enabled_check.isChecked(),
             human_agent_name=self.human_name_edit.text().strip() or "Human Player",
             agent_type_config={
@@ -361,6 +422,12 @@ class SimulationConfigView(QFrame):
         self.ros_angular_spin.setValue(config.ros.angular_speed)
         self.ros_cell_size_spin.setValue(config.ros.cell_size_m)
         self.ros_timeout_spin.setValue(config.ros.command_timeout_s)
+        self.ros_heading_combo.setCurrentIndex(max(0, self.ros_heading_combo.findData(config.ros.initial_heading)))
+        self.ros_turn_combo.setCurrentIndex(max(0, self.ros_turn_combo.findData(config.ros.turn_strategy)))
+        self.ros_return_check.setChecked(config.ros.return_on_bump)
+        self.ros_dry_run_check.setChecked(config.ros.dry_run)
+        self.ros_settle_spin.setValue(config.ros.settle_time_s)
+        self.custom_level = normalize_custom_level(config.custom_level)
         self.human_enabled_check.setChecked(config.human_agent_enabled)
         self.human_name_edit.setText(config.human_agent_name)
         self.print_middleman_check.setChecked(config.print_middleman)

@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QVBoxLayout,
 
 from gui.environment_canvas import GridCanvas
 from gui.environment_symbols import EnvironmentLegendMarker, EnvironmentSymbol
+from gui.real_life_panel import RealLifeRobotPanel
 
 
 class EnvironmentView(QFrame):
@@ -39,11 +40,21 @@ class EnvironmentView(QFrame):
         self.animation_toggle.setChecked(True)
         self.animation_toggle.setToolTip("Disable animation to minimize rendering work.")
         heading.addWidget(self.animation_toggle)
+        self.heat_toggle = QCheckBox("Heat effect")
+        self.heat_toggle.setChecked(True)
+        self.heat_toggle.setToolTip(
+            "Purely visual: the air heats up and fire glows grow over simulated time."
+        )
+        heading.addWidget(self.heat_toggle)
         layout.addLayout(heading)
 
         self.canvas = GridCanvas(self)
         self.animation_toggle.toggled.connect(self.canvas.set_animation_enabled)
+        self.heat_toggle.toggled.connect(self.canvas.set_heat_enabled)
         layout.addWidget(self.canvas, 1)
+        self.robot_panel = RealLifeRobotPanel(self)
+        self.robot_panel.setVisible(False)
+        layout.addWidget(self.robot_panel)
         layout.addWidget(self._build_legend())
 
     def _build_legend(self) -> QWidget:
@@ -53,7 +64,7 @@ class EnvironmentView(QFrame):
         row.setContentsMargins(10, 7, 10, 7)
         row.setSpacing(14)
         row.addWidget(self._legend_item(EnvironmentSymbol.BURNING_TREE, "Wall"))
-        row.addWidget(self._legend_item(EnvironmentSymbol.BURNING_BUSH, "Fire (unknown)"))
+        row.addWidget(self._legend_item(EnvironmentSymbol.BURNING_BUSH, "Fire (passable, out after 2 passes)"))
         row.addWidget(self._legend_item(EnvironmentSymbol.FIRE_TARGET, "Rescue person"))
         row.addWidget(self._legend_item(EnvironmentSymbol.ACTR_AGENT, "Squirtle"))
         row.addWidget(self._legend_item(EnvironmentSymbol.HUMAN_AGENT, "Human agent"))
@@ -101,4 +112,9 @@ class EnvironmentView(QFrame):
             )
         else:
             self.info_label.setText("Not initialized")
+        real_life = callable(getattr(self.environment, "robot_status", None))
+        if self.robot_panel.isVisible() != real_life:
+            self.robot_panel.setVisible(real_life)
+        if real_life:
+            self.robot_panel.refresh(self.environment)
         self.canvas.refresh_from_environment()

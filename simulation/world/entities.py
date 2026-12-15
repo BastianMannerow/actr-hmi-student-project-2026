@@ -52,10 +52,18 @@ class BurningBush(SpatialEntity):
     display_name = "Burning bush (unknown passability)"
     symbol = "b"
     is_uncertain = True
+    #: Driving through the bush this many times stamps the fire out.
+    passes_to_extinguish = 2
 
-    def __init__(self, *, passable: bool) -> None:
+    def __init__(self, *, passable: bool = True) -> None:
         self.passable = bool(passable)
         self.blocks_movement = not self.passable
+        self.passes = 0
+
+    def register_pass(self) -> bool:
+        """Count one drive-through and return True once the fire is out."""
+        self.passes += 1
+        return self.passes >= self.passes_to_extinguish
 
     def __repr__(self) -> str:
         return "BurningBush(passable=<hidden>)"

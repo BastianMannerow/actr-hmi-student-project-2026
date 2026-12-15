@@ -32,12 +32,17 @@ from gui.background_tasks import BackgroundTaskManager, TaskProgressWidget
 from gui.environment_view import EnvironmentView
 from gui.human_input_controller import HumanInputController
 from gui.jump_progress_dialog import JumpProgressDialog
-from gui.mode_toggle import ExecutionModeToggle
+from gui.level_editor_view import LevelEditorView
+from gui.mode_toggle import ExecutionModeToggle, SimulationBackendToggle
 from gui.resources import application_icon_path
 from gui.multi_simulation_view import MultiSimulationRunView
 from gui.simulation_config_view import SimulationConfigView
 from gui.step_log_view import StepLogView
-from simulation.config.models import SPEED_PRESETS, SimulationConfig
+from simulation.config.models import (
+    REAL_LIFE_MAX_SPEED_FACTOR,
+    SPEED_PRESETS,
+    SimulationConfig,
+)
 
 
 class SimulationMainWindow(QMainWindow):
@@ -123,6 +128,18 @@ class SimulationMainWindow(QMainWindow):
         self.config_view.reset_requested.connect(
             self._reset_default_settings
         )
+        self.config_view.environment_mode_changed.connect(
+            self._config_backend_changed
+        )
+        self.environment_view.robot_panel.emergency_stop_requested.connect(
+            self._emergency_stop
+        )
+        # A slow wall-clock tick keeps the robot panel live while every
+        # agent waits for its robot (no ACT-R events, hence no refreshes).
+        self._robot_panel_timer = QTimer(self)
+        self._robot_panel_timer.setInterval(250)
+        self._robot_panel_timer.timeout.connect(self._robot_panel_tick)
+        self._robot_panel_timer.start()
 
         self.statusBar().showMessage(
             "Review the configuration and start the simulation."
@@ -195,8 +212,14 @@ class SimulationMainWindow(QMainWindow):
             self.simulation.config,
             self.left_tabs,
         )
+        self.level_editor = LevelEditorView(
+            self.simulation.config.custom_level, self.left_tabs
+        )
+        self.level_editor.layout_changed.connect(self._custom_level_changed)
+        self.level_editor.start_requested.connect(self._start_custom_grid)
         self.left_tabs.addTab(self.environment_view, "Environment")
         self.left_tabs.addTab(self.config_view, "Configuration")
+        self.left_tabs.addTab(self.level_editor, "Level Editor")
         self.left_tabs.setCurrentWidget(self.config_view)
 
         self.step_log_view = StepLogView(
@@ -240,6 +263,22 @@ class SimulationMainWindow(QMainWindow):
         layout = QHBoxLayout(frame)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(10)
+
+        backend_group = QFrame(frame)
+        backend_group.setObjectName("controlGroup")
+        backend_layout = QVBoxLayout(backend_group)
+        backend_layout.setContentsMargins(8, 6, 8, 6)
+        backend_layout.setSpacing(5)
+        backend_title = QLabel("Simulation Backend")
+        backend_title.setObjectName("groupTitle")
+        backend_layout.addWidget(backend_title)
+        self.backend_toggle = SimulationBackendToggle(
+            self.simulation.config.environment_mode, backend_group
+        )
+        self.backend_toggle.setMinimumWidth(300)
+        self.backend_toggle.backend_changed.connect(self._backend_toggled)
+        backend_layout.addWidget(self.backend_toggle)
+        layout.addWidget(backend_group)
 
         execution_group = QFrame(frame)
         execution_group.setObjectName("controlGroup")
@@ -414,14 +453,23 @@ class SimulationMainWindow(QMainWindow):
         )
         jumping = bool(getattr(self.simulation, "jumping", False))
 
-        self.time_value.setText(
+        time_text = (
             f"Time {float(getattr(self.simulation, 'global_sim_time', 0.0)):.2f}"
         )
+        if initialized and getattr(self.simulation, "real_life_wall_started", None):
+            holds = len(getattr(self.simulation, "_motion_holds", {}) or {})
+            time_text += f" · {holds} robot(s) moving" if holds else " · robots idle"
+        self.time_value.setText(time_text)
         agent_count = len(getattr(self.simulation, "spatial_agents", []))
         self.agent_value.setText(
             f"{agent_count} agent{'s' if agent_count != 1 else ''}"
         )
-        self.state_value.setText(self._state_label(run_state, mode))
+        state_text = self._state_label(run_state, mode)
+        if initialized and run_state == "running" and getattr(
+            self.simulation, "waiting_for_robots", False
+        ):
+            state_text = "Waiting for TurtleBots"
+        self.state_value.setText(state_text)
 
         self.start_button.setText(
             "Restart Simulation" if initialized else "Start Simulation"
@@ -643,8 +691,67 @@ class SimulationMainWindow(QMainWindow):
         self._persist_current_settings()
 
     def _update_speed_label(self) -> None:
-        label, _ = SPEED_PRESETS[self.speed_slider.value()]
+        label, value = SPEED_PRESETS[self.speed_slider.value()]
+        real_life = (
+            hasattr(self, "backend_toggle") and self.backend_toggle.backend() == "ros"
+        )
+        if real_life and (value < 0 or value > REAL_LIFE_MAX_SPEED_FACTOR):
+            label += " → Realtime"
+            self.speed_value.setToolTip(
+                "Real Life Simulation never runs faster than Realtime so that "
+                "cognition cannot outpace the physical robots."
+            )
+        else:
+            self.speed_value.setToolTip("")
         self.speed_value.setText(label)
+
+    # ------------------------------------------------------------------
+    # Digital / Real Life switch, level editor, robots
+    # ------------------------------------------------------------------
+    def _backend_toggled(self, backend: str) -> None:
+        self.config_view.set_environment_mode(backend)
+        self._update_speed_label()
+        self._persist_current_settings()
+        if self.simulation.initialized:
+            self.statusBar().showMessage(
+                "Backend changed. Press Restart Simulation to apply it.", 6000
+            )
+        elif backend == "ros":
+            self.statusBar().showMessage(
+                "Real Life Simulation selected: configure the ROS 2 connection "
+                "in the Configuration tab (or enable Dry run).",
+                6000,
+            )
+
+    def _config_backend_changed(self, backend: str) -> None:
+        if hasattr(self, "backend_toggle") and self.backend_toggle.backend() != backend:
+            self.backend_toggle.set_backend(backend, emit=False)
+        if hasattr(self, "speed_value"):
+            self._update_speed_label()
+
+    def _custom_level_changed(self, layout: dict) -> None:
+        self.config_view.set_custom_level(layout)
+        self._persist_current_settings()
+
+    def _start_custom_grid(self) -> None:
+        self.config_view.set_custom_level(self.level_editor.current_layout())
+        self.config_view.set_virtual_level("custom_grid")
+        self._start_simulation()
+
+    def _emergency_stop(self) -> None:
+        self.simulation.emergency_stop_robots()
+        self.statusBar().showMessage(
+            "Emergency stop: simulation paused and robot goals cancelled.", 8000
+        )
+        self.refresh()
+
+    def _robot_panel_tick(self) -> None:
+        if (
+            self.content_stack.currentIndex() == 0
+            and self.left_tabs.currentWidget() is self.environment_view
+            and self.environment_view.robot_panel.isVisible()
+        ):
+            self.environment_view.robot_panel.refresh(self.environment_view.environment)
 
     def _jump_agent_changed(self) -> None:
         self._populate_productions_for_agent(
@@ -780,6 +887,8 @@ class SimulationMainWindow(QMainWindow):
                 return
         config = self.simulation.reset_settings()
         self.config_view.apply_config(config)
+        self.level_editor.set_layout(config.custom_level, emit=False)
+        self.backend_toggle.set_backend(config.environment_mode, emit=False)
         self.mode_toggle.set_mode(config.execution_mode, emit=False)
         self.speed_slider.blockSignals(True)
         self.speed_slider.setValue(
@@ -828,7 +937,7 @@ class SimulationMainWindow(QMainWindow):
             "running": "Automatic" if mode == "automatic" else "Step ready",
             "paused": "Paused",
             "jumping": "Production jump",
-            "external_motion": "ROS robot moving",
+            "external_motion": "TurtleBot moving",
             "finished": "Finished",
             "stopped": "Stopped",
         }

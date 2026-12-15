@@ -311,6 +311,12 @@ class SimulationHistoryExporter:
             "width": len(matrix[0]) if matrix and matrix[0] else 0,
             "height": len(matrix),
             "cells": cells,
+            "extinguished_fires": list(getattr(environment, "extinguished_fires", []) or []),
+            "robots": (
+                environment.robot_status()
+                if callable(getattr(environment, "robot_status", None))
+                else []
+            ),
         }
 
     @staticmethod
