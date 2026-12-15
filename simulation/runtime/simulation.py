@@ -59,6 +59,7 @@ class Simulation:
         self.history_exporter = SimulationHistoryExporter()
         self.settings_store: SimulationSettingsStore | None = None
         pyactr_extension.fix_pyactr()
+        pyactr_extension.fix_utility_learning()
         self._devnull = open(os.devnull, "w", encoding="utf-8")
 
         # pyactr Event.time values are absolute model times.  Keep the

@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import pyactr as actr
 
+from simulation.integrations import pyactr_extension
+
 
 class Squirtle3D:
     """ACT-R controller for group-aware free navigation in the 3D arena."""
@@ -64,6 +66,10 @@ class Squirtle3D:
     CLOSE_PX = 45        # closer than 0.45 m
     COMFORT_PX = 80      # closer than 0.80 m
     FLEE_PX = 220        # hostile agent closer than 2.2 m is a threat
+
+    # The urge to approach friends is a bit stronger than to avoid enemies.
+    APPROACH_UTILITY = 1.2
+    AVOID_UTILITY = 1.0
 
     UTILITY_NOISE = 0.15
     COLLISION_REWARD = -6.0
@@ -105,6 +111,9 @@ class Squirtle3D:
                 "utility_learning": True,
                 "utility_alpha": 0.2,
                 "utility_noise": self.UTILITY_NOISE,
+                # Approach vs. avoid is a disposition: fixed base utilities
+                # (APPROACH_UTILITY > AVOID_UTILITY), not learned.
+                "fixed_utility_rules": ("SENSE_prioritise_friends", "SENSE_prioritise_threats"),
                 "baselevel_learning": False,
                 "automatic_visual_search": False,
                 # Keep an encoded object until the next deliberate shift;
@@ -112,6 +121,7 @@ class Squirtle3D:
                 "automatic_visual_buffering": False,
             }
         )
+        pyactr_extension.fix_utility_learning()
         self._declare_chunk_types()
         self._seed_semantic_memory(model)
 
@@ -209,8 +219,9 @@ class Squirtle3D:
         The arena publishes every camera detection as a visual object whose
         ``value`` is its colour; ``screen_x`` encodes the bearing (320 =
         straight ahead, smaller = left) and ``screen_y`` the distance in cm.
-        Search order: nearby threat → nearest own colour → nearest Pikachu
-        (everyone likes yellow) → anybody.
+        Two competing search orders: approach first (own colour → Pikachu →
+        threat, slightly higher utility) or avoid first (threat → own colour
+        → Pikachu); then anybody.
         """
         # The adapter only refreshes the track memory, then returns here.
         self._transition(
@@ -221,21 +232,57 @@ class Squirtle3D:
             self.PHASE_SENSE,
             "adapter_perceive",
         )
+        # Approach vs. avoid: two competing ways to start the search. The urge
+        # to approach friends is a bit stronger (APPROACH_UTILITY >
+        # AVOID_UTILITY); utility noise keeps both strategies alive and
+        # utility learning adapts them to their outcomes.
+        for name, target, utility in (
+            ("prioritise_friends", "search_ingroup_first", self.APPROACH_UTILITY),
+            ("prioritise_threats", "search_threat", self.AVOID_UTILITY),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_SENSE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state prioritise
+                    focus =focus
+                    outcome =outcome
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state {target}
+                    focus none
+                    outcome none
+                """,
+                utility=utility,
+            )
+        threat_single = ("enemy_colour =wanted\n                    enemy_scope single",
+                         f"value =wanted\n                screen_y <{self.FLEE_PX}")
+        # Pikachu hates every colour but its own:
+        threat_all = ("colour =own\n                    enemy_scope all",
+                      f"value ~=own\n                screen_y <{self.FLEE_PX}")
+        own = ("colour =wanted", "value =wanted\n                screen_y lowest")
+        # Everybody also likes Pikachu (yellow).
+        friend = ("friend_colour =wanted", "value =wanted\n                screen_y lowest")
         searches = (
-            # (production, from state, self-model binding, request, await state)
-            # One hostile colour (green→red, red→blue, blue→green):
-            ("search_threat", "search_threat",
-             "enemy_colour =wanted\n                    enemy_scope single",
-             f"value =wanted\n                screen_y <{self.FLEE_PX}", "await_threat"),
-            # Pikachu hates every colour but its own:
-            ("search_any_threat", "search_threat",
-             "colour =own\n                    enemy_scope all",
-             f"value ~=own\n                screen_y <{self.FLEE_PX}", "await_threat"),
-            ("search_ingroup", "search_ingroup", "colour =wanted",
-             "value =wanted\n                screen_y lowest", "await_ingroup"),
-            # Everybody also likes Pikachu (yellow).
-            ("search_friend", "search_friend", "friend_colour =wanted",
-             "value =wanted\n                screen_y lowest", "await_friend"),
+            # (production, from state, (self-model binding, request), await state)
+            # Avoid first: threat → own colour → Pikachu.
+            ("search_threat", "search_threat", threat_single, "await_threat"),
+            ("search_any_threat", "search_threat", threat_all, "await_threat"),
+            ("search_ingroup", "search_ingroup", own, "await_ingroup"),
+            ("search_friend", "search_friend", friend, "await_friend"),
+            # Approach first: own colour → Pikachu → threat.
+            ("search_ingroup_first", "search_ingroup_first", own, "await_ingroup_first"),
+            ("search_friend_first", "search_friend_first", friend, "await_friend_first"),
+            ("search_threat_last", "search_threat_last", threat_single, "await_threat_last"),
+            ("search_any_threat_last", "search_threat_last", threat_all, "await_threat_last"),
+        )
+        searches = tuple(
+            (name, state, binding, request, await_state)
+            for name, state, (binding, request), await_state in searches
         )
         for name, state, binding, request, await_state in searches:
             model.productionstring(
@@ -288,6 +335,9 @@ class Squirtle3D:
             ("await_threat", "threat_seen"),
             ("await_ingroup", "ingroup_seen"),
             ("await_friend", "friend_seen"),
+            ("await_ingroup_first", "ingroup_seen_first"),
+            ("await_friend_first", "friend_seen_first"),
+            ("await_threat_last", "threat_seen_last"),
             ("await_any", "agent_seen"),
         ):
             model.productionstring(
@@ -323,6 +373,9 @@ class Squirtle3D:
             ("await_threat", "no_threat", self.PHASE_SENSE, "search_ingroup"),
             ("await_ingroup", "own_colour_not_visible", self.PHASE_SENSE, "search_friend"),
             ("await_friend", "ingroup_not_visible", self.PHASE_AWARE, "adapter_recall"),
+            ("await_ingroup_first", "own_colour_not_visible_first", self.PHASE_SENSE, "search_friend_first"),
+            ("await_friend_first", "friends_not_visible", self.PHASE_SENSE, "search_threat_last"),
+            ("await_threat_last", "no_threat_last", self.PHASE_AWARE, "adapter_recall"),
             ("await_any", "nobody_visible", self.PHASE_DECIDE, "explore"),
         ):
             model.productionstring(

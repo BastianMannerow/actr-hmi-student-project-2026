@@ -30,6 +30,31 @@ _VISUAL_PATCHED = False
 SHIFT_TOLERANCE_PX = 60.0
 
 
+def fix_utility_learning() -> None:
+    """Let a model keep the base utility of selected productions.
+
+    ``model_parameters["fixed_utility_rules"]`` names productions whose
+    utility is a fixed base utility (a disposition such as "approach is a bit
+    stronger than avoid"); utility learning still adapts every other rule.
+    """
+    from pyactr import utilities as actr_utilities
+
+    original = actr_utilities.modify_utilities
+    if getattr(original, "_keeps_fixed_rules", False):
+        return
+
+    def modify_utilities(time, reward, rulenames, rules, model_parameters):
+        fixed = set(model_parameters.get("fixed_utility_rules", ()) or ())
+        kept = {name: rules[name]["utility"] for name in fixed if name in rules}
+        result = original(time, reward, rulenames, rules, model_parameters)
+        for name, utility in kept.items():
+            rules[name]["utility"] = utility
+        return result
+
+    modify_utilities._keeps_fixed_rules = True
+    actr_utilities.modify_utilities = modify_utilities
+
+
 def fix_pyactr() -> None:
     """
     Monkey-patch pyACT-R's :class:`VisualLocation` search routine.

@@ -277,6 +277,11 @@ class Squirtle3DTest(unittest.TestCase):
         ]
         self.assertTrue(any("ENCODED VIS OBJECT" in str(r.get("event")) for r in visual_events))
         self.assertIsNone(simulation.last_error)
+        # Approach beats avoid by a fixed base utility (not learned away).
+        rules = simulation.spatial_agents[0].actr_agent.productions
+        self.assertEqual(rules["SENSE_prioritise_friends"]["utility"], 1.2)
+        self.assertEqual(rules["SENSE_prioritise_threats"]["utility"], 1.0)
+        self.assertGreater(fired["SENSE"], 0)
 
     def test_novis_variant_runs_without_visual_module(self):
         simulation = Simulation(Tracer())

@@ -111,7 +111,7 @@ class Squirtle3DAdapter:
             self._establish_identity()
         elif production == "SENSE_scan_surroundings":
             self._update_awareness()
-        elif production == "SENSE_ingroup_not_visible":
+        elif production in {"SENSE_ingroup_not_visible", "SENSE_no_threat_last"}:
             self._recall_lost_agent()
         elif production in {
             "DECIDE_ingroup_back_off",
@@ -226,7 +226,7 @@ class Squirtle3DAdapter:
         seen_tracks = self._update_tracks(detections, pose, now)
         self._decay_tracks(pose, now, seen_tracks)
         self._sense_walls()
-        self._set_goal("SENSE", "search_threat", "none", "tracks_updated")
+        self._set_goal("SENSE", "prioritise", "none", "tracks_updated")
 
     def _recall_lost_agent(self) -> None:
         """No in-group member in view: is someone relevant probably nearby?"""

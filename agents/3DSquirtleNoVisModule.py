@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import pyactr as actr
 
+from simulation.integrations import pyactr_extension
+
 
 class Squirtle3DNoVisModule:
     """ACT-R controller for group-aware free navigation in the 3D arena."""
@@ -53,6 +55,9 @@ class Squirtle3DNoVisModule:
     PHASE_HAZARD = "HAZARD"
 
     UTILITY_NOISE = 0.15
+    # The urge to approach friends is a bit stronger than to avoid enemies.
+    APPROACH_UTILITY = 1.2
+    AVOID_UTILITY = 1.0
     COLLISION_REWARD = -6.0
     COHESION_REWARD = 4.0
     ESCAPE_REWARD = 4.0
@@ -92,10 +97,14 @@ class Squirtle3DNoVisModule:
                 "utility_learning": True,
                 "utility_alpha": 0.2,
                 "utility_noise": self.UTILITY_NOISE,
+                # Approach vs. avoid is a disposition: fixed base utilities
+                # (APPROACH_UTILITY > AVOID_UTILITY), not learned.
+                "fixed_utility_rules": ("SENSE_scan_for_friends", "SENSE_scan_for_threats"),
                 "baselevel_learning": False,
                 "automatic_visual_search": False,
             }
         )
+        pyactr_extension.fix_utility_learning()
         self._declare_chunk_types()
         self._seed_semantic_memory(model)
 
@@ -187,27 +196,38 @@ class Squirtle3DNoVisModule:
     # SENSE: read the camera through the adapter
     # ------------------------------------------------------------------
     def _add_sensing_productions(self, model) -> None:
-        model.productionstring(
-            name=f"{self.PHASE_SENSE}_scan_surroundings",
-            string=f"""
-                =g>
-                isa arena_goal
-                phase {self.PHASE_SENSE}
-                state scan
-                focus =focus
-                outcome =outcome
-                =self_model_imaginal>
-                isa self_model
-                colour =own
-                ==>
-                =g>
-                isa arena_goal
-                phase {self.PHASE_SENSE}
-                state adapter_perceive
-                focus none
-                outcome none
-            """,
-        )
+        """Approach vs. avoid compete by base utility.
+
+        Both productions hand the camera image to the adapter; ``focus``
+        tells it which agents to attend first (friends or threats). The urge
+        to approach is a bit stronger (APPROACH_UTILITY > AVOID_UTILITY).
+        """
+        for name, priority, utility in (
+            ("scan_for_friends", "friends", self.APPROACH_UTILITY),
+            ("scan_for_threats", "threats", self.AVOID_UTILITY),
+        ):
+            model.productionstring(
+                name=f"{self.PHASE_SENSE}_{name}",
+                string=f"""
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state scan
+                    focus =focus
+                    outcome =outcome
+                    =self_model_imaginal>
+                    isa self_model
+                    colour =own
+                    ==>
+                    =g>
+                    isa arena_goal
+                    phase {self.PHASE_SENSE}
+                    state adapter_perceive
+                    focus {priority}
+                    outcome none
+                """,
+                utility=utility,
+            )
 
     # ------------------------------------------------------------------
     # APPRAISE: classify the attended agent via declarative memory

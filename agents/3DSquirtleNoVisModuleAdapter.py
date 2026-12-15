@@ -108,8 +108,8 @@ class Squirtle3DNoVisModuleAdapter:
 
         if production == "IDENTITY_establish_self":
             self._establish_identity()
-        elif production == "SENSE_scan_surroundings":
-            self._perceive_and_attend()
+        elif production in {"SENSE_scan_for_friends", "SENSE_scan_for_threats"}:
+            self._perceive_and_attend(production.endswith("friends"))
         elif production == "DECIDE_approach_ingroup":
             self._plan_approach()
         elif production == "DECIDE_flee_outgroup":
@@ -198,7 +198,7 @@ class Squirtle3DNoVisModuleAdapter:
     # ------------------------------------------------------------------
     # SENSE: perception, track maintenance and attention
     # ------------------------------------------------------------------
-    def _perceive_and_attend(self) -> None:
+    def _perceive_and_attend(self, friends_first: bool = False) -> None:
         detections = self._detections()
         pose = self._pose()
         now = self._now()
@@ -209,11 +209,15 @@ class Squirtle3DNoVisModuleAdapter:
         if detections:
             # Salience: proximity, boosted for the hostile colour (threats
             # are attended first), centred detections slightly preferred.
+            # ACT-R chose the priority by base utility (SENSE_scan_for_*):
+            # the preferred group is attended first, then by proximity.
+            preferred = self.friend_colours if friends_first else self.enemy_colours
+
             def salience(item: dict[str, Any]) -> float:
                 proximity = 1.0 / max(0.2, float(item["distance"]))
-                threat = 0.8 if item["colour"] in self.enemy_colours else 0.0
+                priority = 0.8 if item["colour"] in preferred else 0.0
                 centrality = 0.3 * (1.0 - min(1.0, abs(float(item["bearing"])) / math.pi))
-                return proximity + threat + centrality
+                return proximity + priority + centrality
 
             focus = max(detections, key=salience)
             self.attended = focus
