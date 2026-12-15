@@ -183,7 +183,7 @@ class LevelEditorView(QFrame):
         root.addLayout(heading)
 
         self.disabled_banner = QLabel("")
-        self.disabled_banner.setObjectName("muted")
+        self.disabled_banner.setObjectName("infoBanner")
         self.disabled_banner.setWordWrap(True)
         self.disabled_banner.setVisible(False)
         root.addWidget(self.disabled_banner)

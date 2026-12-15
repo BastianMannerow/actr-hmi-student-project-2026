@@ -36,6 +36,9 @@ def level_dimensions(
 
         layout = normalize_custom_level(custom_level)
         return int(layout["height"]), int(layout["width"])
+    if level_type == "space3d":
+        # Continuous 6 m x 6 m arena, reported as 0.5 m cells for generic code.
+        return 12, 12
     try:
         return LEVEL_DIMENSIONS[level_type]
     except KeyError as exc:

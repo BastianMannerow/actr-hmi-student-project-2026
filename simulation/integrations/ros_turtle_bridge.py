@@ -56,6 +56,7 @@ class _RobotChannel:
     odom_yaw_origin: float | None = None
     last_odom_time: float = 0.0
     last_motion_seconds: float = 0.0
+    last_drive_sign: float = 1.0
 
 
 def robot_status_from_channel(name: str, channel: _RobotChannel) -> dict[str, Any]:
@@ -95,8 +96,11 @@ class RosTurtleBridge:
         on_motion_finished: Callable[[str, bool, bool], None],
         on_bump: Callable[[str], None] | None = None,
         on_error: Callable[[str, str], None] | None = None,
+        enable_camera: bool = False,
     ) -> None:
         self.agents = agents
+        self.enable_camera = bool(enable_camera)
+        self._camera_frames: dict[str, tuple[float, list[Any]]] = {}
         self.config = config
         # Callbacks are invoked from worker threads. The environment forwards
         # them to the GUI/simulation thread; never touch Qt objects here.
@@ -165,6 +169,8 @@ class RosTurtleBridge:
                     self._odom_callback(name),
                     10,
                 )
+                if self.enable_camera:
+                    self._subscribe_camera(name, namespace)
 
             from rclpy.executors import MultiThreadedExecutor
 
@@ -236,6 +242,132 @@ class RosTurtleBridge:
         self._create_generic_bumper_subscription(
             str(getattr(channel.agent, "name", "")), channel.namespace
         )
+
+    # ------------------------------------------------------------------
+    # Camera colour detection (3D arena)
+    # ------------------------------------------------------------------
+    def _subscribe_camera(self, agent_name: str, namespace: str) -> None:
+        """Subscribe to the robot camera and run colour-marker detection.
+
+        Uses ``sensor_msgs/Image`` (rgb8/bgr8/rgba8/bgra8) with a best-effort
+        sensor QoS. Detection runs in the ROS callback thread; only the
+        resulting detections are shared, guarded by the bridge lock.
+        """
+        try:
+            from rclpy.qos import qos_profile_sensor_data
+            from sensor_msgs.msg import Image
+        except ImportError as exc:
+            self.on_error(agent_name, f"Camera disabled: {exc}")
+            return
+        from simulation.integrations.camera_color_detection import (
+            CameraModel,
+            detect_colour_markers,
+            image_message_to_rgb,
+        )
+
+        camera = CameraModel(
+            horizontal_fov_deg=float(getattr(self.config, "camera_hfov_deg", 69.0)),
+            marker_height_m=float(getattr(self.config, "marker_height_m", 0.10)),
+        )
+        last_processed = {"time": 0.0}
+
+        def callback(message: Any) -> None:
+            now = time.monotonic()
+            if now - last_processed["time"] < 0.1:  # at most 10 Hz
+                return
+            last_processed["time"] = now
+            rgb = image_message_to_rgb(message)
+            if rgb is None:
+                return
+            if rgb.shape[1] > 640:  # keep detection cheap on large frames
+                factor = int(math.ceil(rgb.shape[1] / 640))
+                rgb = rgb[::factor, ::factor]
+            detections = detect_colour_markers(rgb, camera)
+            with self._lock:
+                self._camera_frames[agent_name] = (now, detections)
+
+        self._node.create_subscription(
+            Image,
+            self._join_topic(namespace, str(getattr(self.config, "camera_topic", "oakd/rgb/preview/image_raw"))),
+            callback,
+            qos_profile_sensor_data,
+        )
+
+    def camera_detections(self, agent: Any) -> list[Any] | None:
+        """Latest detections, or ``None`` if no fresh frame is available."""
+        if not self.enable_camera:
+            return None
+        with self._lock:
+            frame = self._camera_frames.get(str(getattr(agent, "name", "")))
+        if frame is None:
+            return None
+        stamp, detections = frame
+        if time.monotonic() - stamp > float(getattr(self.config, "camera_max_age_s", 1.0)):
+            return None
+        return list(detections)
+
+    def move_primitive(self, agent: Any, rotation: float, distance: float) -> bool:
+        """Rotate by ``rotation`` rad, then drive ``distance`` m (3D arena)."""
+        name = str(getattr(agent, "name", ""))
+        with self._lock:
+            channel = self._channels.get(name)
+            if channel is None or channel.busy:
+                return False
+            channel.busy = True
+            channel.bumped = False
+        try:
+            self._motion_executor.submit(self._execute_primitive, channel, rotation, distance)
+        except RuntimeError:
+            with self._lock:
+                channel.busy = False
+            return False
+        return True
+
+    def _execute_primitive(self, channel: _RobotChannel, rotation: float, distance: float) -> None:
+        success = False
+        bumped = False
+        started = time.monotonic()
+        name = str(getattr(channel.agent, "name", ""))
+        start_xy = channel.odom_xy
+        try:
+            success = True
+            if abs(rotation) > 0.01:
+                self._set_phase(channel, "rotating", f"rotate {math.degrees(rotation):+.0f}°")
+                success = self._rotate(channel, rotation)
+                channel.heading = self._normalize_angle(channel.heading + rotation)
+            if success and abs(distance) > 1e-3:
+                self._set_phase(channel, "driving", f"drive {distance:+.2f} m")
+                drive_started = time.monotonic()
+                success = self._drive(channel, distance)
+                bumped = channel.bumped
+                if bumped and getattr(self.config, "return_on_bump", True):
+                    success = False
+                    self._return_after_bump(channel, start_xy, time.monotonic() - drive_started)
+            settle = float(getattr(self.config, "settle_time_s", 0.0) or 0.0)
+            if success and settle > 0:
+                self._set_phase(channel, "settling")
+                time.sleep(settle)
+        except Exception as exc:
+            success = False
+            with self._lock:
+                channel.last_error = f"{type(exc).__name__}: {exc}"
+            self.on_error(name, f"{type(exc).__name__}: {exc}")
+        finally:
+            try:
+                self._publish_stop(channel)
+            except Exception:
+                pass
+            with self._lock:
+                channel.busy = False
+                channel.current_goal = None
+                channel.bumped = False
+                channel.last_motion_seconds = time.monotonic() - started
+                channel.moves_completed += 1 if success else 0
+                channel.moves_failed += 0 if success else 1
+                channel.bumps += 1 if bumped else 0
+                channel.phase = "idle" if not channel.last_error else "error"
+                channel.phase_started = time.monotonic()
+            self.on_motion_finished(name, success, bumped)
 
     def move_grid(self, agent: Any, dr: int, dc: int) -> bool:
         name = str(getattr(agent, "name", ""))
@@ -362,8 +494,9 @@ class RosTurtleBridge:
         if travelled < 0.01:
             return
         channel.bumped = False
+        direction = -1.0 if channel.last_drive_sign >= 0 else 1.0
         self._set_phase(channel, "returning", f"reverse {travelled:.2f} m")
-        self._drive(channel, -travelled)
+        self._drive(channel, direction * travelled)
 
     def _rotate(self, channel: _RobotChannel, angle: float) -> bool:
         if self.config.interface_mode == "irobot_actions":
@@ -377,6 +510,8 @@ class RosTurtleBridge:
         return not channel.bumped
 
     def _drive(self, channel: _RobotChannel, distance: float) -> bool:
+        if channel.phase != "returning":
+            channel.last_drive_sign = 1.0 if distance >= 0 else -1.0
         if self.config.interface_mode == "irobot_actions":
             return self._action_drive(channel, distance)
         self._publish_for(
@@ -647,6 +782,7 @@ class SimulatedTurtleBridge:
         on_bump: Callable[[str], None] | None = None,
         on_error: Callable[[str, str], None] | None = None,
         time_scale: float = 1.0,
+        enable_camera: bool = False,
     ) -> None:
         self.agents = agents
         self.config = config
@@ -741,6 +877,50 @@ class SimulatedTurtleBridge:
                     channel.moves_failed += 1
             if not self._closed.is_set():
                 self.on_motion_finished(name, success, False)
+
+    def move_primitive(self, agent: Any, rotation: float, distance: float) -> bool:
+        name = str(getattr(agent, "name", ""))
+        with self._lock:
+            channel = self._channels.get(name)
+            if channel is None or channel.busy or self._closed.is_set():
+                return False
+            channel.busy = True
+        try:
+            self._executor.submit(self._run_primitive, channel, rotation, distance)
+        except RuntimeError:
+            with self._lock:
+                channel.busy = False
+            return False
+        return True
+
+    def _run_primitive(self, channel: _RobotChannel, rotation: float, distance: float) -> None:
+        name = str(getattr(channel.agent, "name", ""))
+        started = time.monotonic()
+        ok = True
+        try:
+            if abs(rotation) > 0.01:
+                ok = self._phase(channel, "rotating", f"rotate {math.degrees(rotation):+.0f}°",
+                                 abs(rotation) / self.config.angular_speed)
+                channel.heading = RosTurtleBridge._normalize_angle(channel.heading + rotation)
+            if ok and abs(distance) > 1e-3:
+                ok = self._phase(channel, "driving", f"drive {distance:+.2f} m",
+                                 abs(distance) / self.config.linear_speed)
+            settle = float(getattr(self.config, "settle_time_s", 0.0) or 0.0)
+            if ok and settle > 0:
+                ok = self._phase(channel, "settling", "", settle)
+        finally:
+            with self._lock:
+                channel.busy = False
+                channel.phase = "idle"
+                channel.phase_started = time.monotonic()
+                channel.last_motion_seconds = time.monotonic() - started
+                channel.moves_completed += 1 if ok else 0
+                channel.moves_failed += 0 if ok else 1
+            if not self._closed.is_set():
+                self.on_motion_finished(name, ok, False)
+
+    def camera_detections(self, _agent: Any) -> None:
+        return None  # dry run: the twin geometry provides perception
 
     def cancel_all(self) -> None:
         return None

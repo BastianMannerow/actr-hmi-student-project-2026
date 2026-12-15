@@ -27,6 +27,8 @@ class Middleman:
             "A": self.experiment_environment.move_agent_left,
             "S": self.experiment_environment.move_agent_bottom,
             "D": self.experiment_environment.move_agent_right,
+            # Free motion (3D arena): rotate/drive by the agent's planned values.
+            "F": getattr(self.experiment_environment, "move_agent_free", None),
         }.get(str(key).upper())
         if movement is None:
             return False
@@ -49,6 +51,10 @@ class Middleman:
         environment = self.experiment_environment
         if environment is None:
             return [set()], [{}]
+        custom_stimulus = getattr(environment, "agent_stimulus", None)
+        if callable(custom_stimulus):
+            # Gridless worlds (3D arena) publish camera detections instead.
+            return custom_stimulus(agent)
         matrix = environment.level_matrix
         position = environment.find_agent(agent)
         if position is None:
@@ -145,10 +151,10 @@ class Middleman:
             return str(element.symbol)
         return None
 
-    def detect_bump(self, agent: AgentConstruct, *, reason: str = "obstacle") -> None:
+    def detect_bump(self, agent: AgentConstruct, *, reason: str = "obstacle", **details: Any) -> None:
         adapter = getattr(agent, "actr_adapter", None)
         callback = getattr(adapter, "on_bump_detected", None)
         if callable(callback):
-            callback(reason=reason)
+            callback(reason=reason, **details)
         if self.print_middleman:
             print(f"{agent.name}: bump detected ({reason})")

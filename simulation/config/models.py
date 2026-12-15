@@ -22,7 +22,11 @@ ENVIRONMENT_MODES: tuple[tuple[str, str], ...] = (
 VIRTUAL_LEVELS: tuple[tuple[str, str], ...] = (
     ("Turtle Simulation (random)", "turtle_simulation"),
     ("Custom Grid (Level Editor)", "custom_grid"),
+    ("3D Arena (agents only, free navigation)", "space3d"),
 )
+
+#: Levels without a cell grid; the Level Editor is disabled for them.
+GRIDLESS_LEVELS = frozenset({"space3d"})
 
 # Real-life runs must never let cognition outpace the physical robots.  Faster
 # presets are clamped to this value while the ROS backend is active.
@@ -83,6 +87,10 @@ class RosConfig:
     return_on_bump: bool = True
     dry_run: bool = False
     settle_time_s: float = 0.25
+    camera_topic: str = "oakd/rgb/preview/image_raw"
+    camera_hfov_deg: float = 69.0
+    marker_height_m: float = 0.10
+    camera_max_age_s: float = 1.0
     # Network (Johannes' TurtleBot 4 setup: ROS 2 Jazzy, Fast DDS discovery
     # server on the robot's RPi4, same ROS_DOMAIN_ID on PC and robot).
     # Empty / -1 means "keep what the sourced shell already exported".
@@ -140,6 +148,11 @@ class RosConfig:
             return_on_bump=bool(payload.get("return_on_bump", True)),
             dry_run=bool(payload.get("dry_run", False)),
             settle_time_s=max(0.0, float(payload.get("settle_time_s", 0.25))),
+            camera_topic=str(payload.get("camera_topic", "oakd/rgb/preview/image_raw")).strip()
+            or "oakd/rgb/preview/image_raw",
+            camera_hfov_deg=min(170.0, max(10.0, float(payload.get("camera_hfov_deg", 69.0)))),
+            marker_height_m=max(0.01, float(payload.get("marker_height_m", 0.10))),
+            camera_max_age_s=max(0.05, float(payload.get("camera_max_age_s", 1.0))),
             domain_id=min(232, max(-1, int(payload.get("domain_id", -1)))),
             discovery_server=str(payload.get("discovery_server", "")).strip(),
             super_client=bool(payload.get("super_client", True)),
@@ -250,6 +263,8 @@ class SimulationConfig:
         self.ros.validate()
         if self.human_agent_enabled and not self.human_agent_name.strip():
             raise ValueError("The human agent needs a name.")
+        if self.virtual_level in GRIDLESS_LEVELS and self.human_agent_enabled:
+            raise ValueError("The human-controlled agent is available only in grid levels.")
         if self.environment_mode == "ros" and self.human_agent_enabled:
             raise ValueError("The GUI-controlled human agent is available only in the virtual environment.")
         if sum(max(0, item.count) for item in self.agent_type_config.values()) < 1:

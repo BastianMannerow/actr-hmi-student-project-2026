@@ -548,3 +548,21 @@ QFrame#sectionCard QWidget#qt_scrollarea_viewport, QScrollArea > QWidget > QWidg
     background: transparent;
 }
 """
+
+APP_STYLESHEET += """
+QPushButton#primaryButton:disabled {
+    background: #1c2233;
+    color: #5d6679;
+}
+QPushButton#modeSegment:disabled, QPushButton#modeSegment:checked:disabled {
+    background: transparent;
+    color: #4a5263;
+}
+QLabel#infoBanner {
+    background: #1d2640;
+    color: #c9d6ff;
+    border: 1px solid #2f3d66;
+    border-radius: 10px;
+    padding: 8px 12px;
+}
+"""

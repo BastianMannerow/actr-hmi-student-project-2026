@@ -136,6 +136,10 @@ class SimulationMainWindow(QMainWindow):
         self.config_view.environment_mode_changed.connect(
             self._config_backend_changed
         )
+        self.config_view.level_changed.connect(self._level_selection_changed)
+        self._level_selection_changed(
+            str(self.config_view.virtual_level_combo.currentData())
+        )
         self.environment_view.robot_panel.emergency_stop_requested.connect(
             self._emergency_stop
         )
@@ -747,6 +751,22 @@ class SimulationMainWindow(QMainWindow):
             self.backend_toggle.set_backend(backend, emit=False)
         if hasattr(self, "speed_value"):
             self._update_speed_label()
+
+    def _level_selection_changed(self, level: str) -> None:
+        """The level editor only applies to grid worlds; grey it out otherwise."""
+        from simulation.config.models import GRIDLESS_LEVELS
+
+        gridless = level in GRIDLESS_LEVELS
+        self.level_editor.set_editor_enabled(
+            not gridless,
+            "The 3D arena contains only the agents in a bounded free space; "
+            "there is no grid to edit." if gridless else "",
+        )
+        index = self.left_tabs.indexOf(self.level_editor)
+        if index >= 0:
+            self.left_tabs.setTabToolTip(
+                index, "Not available for the 3D arena" if gridless else ""
+            )
 
     def _custom_level_changed(self, layout: dict) -> None:
         self.config_view.set_custom_level(layout)

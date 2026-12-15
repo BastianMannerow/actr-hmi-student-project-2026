@@ -282,6 +282,9 @@ class SimulationHistoryExporter:
 
     @staticmethod
     def _serialize_environment(environment: Any) -> dict[str, Any]:
+        serializer = getattr(environment, "serialize", None)
+        if callable(serializer):
+            return serializer()
         matrix = getattr(environment, "level_matrix", None)
         if not matrix:
             return {"backend": None, "width": 0, "height": 0, "cells": []}
