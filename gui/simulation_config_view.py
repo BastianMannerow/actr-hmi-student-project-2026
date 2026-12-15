@@ -33,6 +33,7 @@ from simulation.config.models import (
     VIRTUAL_LEVELS,
     normalize_custom_level,
 )
+from gui.collapsible_section import CollapsibleSection
 from simulation.discovery.agent_discovery import AgentDiscovery, AgentTypeInfo
 from simulation.world.level_builder import level_dimensions
 
@@ -63,13 +64,15 @@ class SimulationConfigView(QFrame):
         outer.setContentsMargins(14, 14, 14, 14)
         outer.setSpacing(10)
         heading = QHBoxLayout()
-        title = QLabel("Simulation Configuration")
+        title = QLabel("Setup")
         title.setObjectName("sectionTitle")
         self.discovery_summary = QLabel("")
         self.discovery_summary.setObjectName("muted")
-        self.refresh_agents_button = QPushButton("Rescan Agents")
+        self.refresh_agents_button = QPushButton("↻ Rescan agents")
+        self.refresh_agents_button.setObjectName("ghostButton")
         self.refresh_agents_button.clicked.connect(self.refresh_agent_types)
-        self.reset_button = QPushButton("Reset to Default Settings")
+        self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setObjectName("ghostButton")
         self.reset_button.clicked.connect(self.reset_requested.emit)
         heading.addWidget(title)
         heading.addStretch(1)
@@ -86,16 +89,32 @@ class SimulationConfigView(QFrame):
         content_layout.setContentsMargins(2, 2, 8, 2)
         content_layout.setSpacing(12)
 
-        content_layout.addWidget(self._build_world_group())
-        self.ros_group = self._build_ros_group()
-        content_layout.addWidget(self.ros_group)
-        content_layout.addWidget(self._build_human_agent_group())
-        content_layout.addWidget(self._build_logging_group())
-        self.agent_group = QGroupBox("Agent Types Discovered in the agents Folder")
+        # Ordered by how often they are needed: who runs, where, then the
+        # rarely touched details (collapsed by default).
+        self.agent_group = QGroupBox("Agents")
         self.agent_grid = QGridLayout(self.agent_group)
         self.agent_grid.setColumnStretch(0, 1)
         self.agent_grid.setColumnStretch(3, 2)
-        content_layout.addWidget(self.agent_group)
+        self.agent_section = CollapsibleSection(
+            "Agents", self.agent_group, subtitle="from the agents folder"
+        )
+        content_layout.addWidget(self.agent_section)
+        self.world_section = CollapsibleSection("World", self._build_world_group())
+        content_layout.addWidget(self.world_section)
+        self.ros_group = CollapsibleSection(
+            "Real-life robots", self._build_ros_group(), subtitle="ROS 2 TurtleBots"
+        )
+        content_layout.addWidget(self.ros_group)
+        self.human_section = CollapsibleSection(
+            "Human player", self._build_human_agent_group(), expanded=False,
+            subtitle="optional, WASD / arrow keys",
+        )
+        content_layout.addWidget(self.human_section)
+        self.advanced_section = CollapsibleSection(
+            "Advanced", self._build_logging_group(), expanded=False,
+            subtitle="focus position, logging, performance",
+        )
+        content_layout.addWidget(self.advanced_section)
         content_layout.addStretch(1)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -112,7 +131,9 @@ class SimulationConfigView(QFrame):
             max(0, self.environment_mode_combo.findData(self._current_config.environment_mode))
         )
         self.environment_mode_combo.currentIndexChanged.connect(self._environment_mode_changed)
-        form.addRow("Backend", self.environment_mode_combo)
+        # The backend is chosen with the switch in the command bar; the combo
+        # stays as the single source of truth but is not shown twice.
+        self.environment_mode_combo.setVisible(False)
 
         self.virtual_level_combo = QComboBox(group)
         for label, value in VIRTUAL_LEVELS:
@@ -121,11 +142,11 @@ class SimulationConfigView(QFrame):
             max(0, self.virtual_level_combo.findData(self._current_config.virtual_level))
         )
         self.virtual_level_combo.currentIndexChanged.connect(self._virtual_level_changed)
-        form.addRow("Level / real-life shadow map", self.virtual_level_combo)
+        form.addRow("Level", self.virtual_level_combo)
 
         self.matrix_size_label = QLabel(group)
         self.matrix_size_label.setObjectName("muted")
-        form.addRow("Matrix size", self.matrix_size_label)
+        form.addRow("Size", self.matrix_size_label)
 
         focus_row = QWidget(group)
         focus_layout = QHBoxLayout(focus_row)
@@ -138,13 +159,14 @@ class SimulationConfigView(QFrame):
         focus_layout.addWidget(QLabel("Y"))
         focus_layout.addWidget(self.focus_y_spin)
         focus_layout.addStretch(1)
-        form.addRow("ACT-R focus position", focus_row)
+        self._focus_row = focus_row
         self.los_spin = self._integer_spin(0, 1000, self._current_config.los)
-        form.addRow("Line of sight (LOS)", self.los_spin)
+        self.los_spin.setToolTip("How many cells an agent can see in each direction.")
+        form.addRow("Line of sight (cells)", self.los_spin)
         return group
 
     def _build_ros_group(self) -> QGroupBox:
-        group = QGroupBox("ROS 2 TurtleBot Connection")
+        group = QGroupBox("Real-life robots")
         form = QFormLayout(group)
         ros = self._current_config.ros
         self.ros_interface_combo = QComboBox(group)
@@ -204,33 +226,40 @@ class SimulationConfigView(QFrame):
         form.addRow(self.ros_dry_run_check)
         form.addRow("ROS domain ID", self.ros_domain_spin)
         form.addRow("Discovery server", self.ros_discovery_edit)
-        form.addRow(self.ros_super_client_check)
-        form.addRow("RMW implementation", self.ros_rmw_edit)
-        form.addRow("Control interface", self.ros_interface_combo)
         form.addRow("Namespace template", self.ros_namespace_edit)
-        form.addRow("Velocity topic", self.ros_cmd_vel_edit)
-        form.addRow("Drive action", self.ros_drive_action_edit)
-        form.addRow("Rotate action", self.ros_rotate_action_edit)
-        form.addRow("Odometry topic", self.ros_odom_edit)
-        form.addRow("Bumper topic", self.ros_bumper_edit)
-        form.addRow("Node prefix", self.ros_node_prefix_edit)
-        form.addRow("Linear speed (m/s)", self.ros_linear_spin)
-        form.addRow("Angular speed (rad/s)", self.ros_angular_spin)
-        form.addRow("Grid cell size (m)", self.ros_cell_size_spin)
-        form.addRow("Command timeout (s)", self.ros_timeout_spin)
         form.addRow("Robot start heading", self.ros_heading_combo)
-        form.addRow("Turning", self.ros_turn_combo)
-        form.addRow("Settle time after a move (s)", self.ros_settle_spin)
-        form.addRow(self.ros_return_check)
         note = QLabel(
-            "Agent 1 drives tb1, agent 2 drives tb2, … (namespace template). Each agent "
-            "waits while its robot turns, drives and settles; the digital twin is "
-            "updated only after the robot has arrived, and the speed is capped at "
-            "Realtime. The selected level remains the GUI/perception shadow map."
+            "Agent 1 drives tb1, agent 2 drives tb2, … Each agent waits until its "
+            "robot has turned, driven and settled; the digital twin moves only "
+            "after the robot has arrived."
         )
         note.setWordWrap(True)
         note.setObjectName("muted")
         form.addRow(note)
+
+        details = QGroupBox("Robot details", group)
+        details_form = QFormLayout(details)
+        details_form.addRow(self.ros_super_client_check)
+        details_form.addRow("RMW implementation", self.ros_rmw_edit)
+        details_form.addRow("Control interface", self.ros_interface_combo)
+        details_form.addRow("Velocity topic", self.ros_cmd_vel_edit)
+        details_form.addRow("Drive action", self.ros_drive_action_edit)
+        details_form.addRow("Rotate action", self.ros_rotate_action_edit)
+        details_form.addRow("Odometry topic", self.ros_odom_edit)
+        details_form.addRow("Bumper topic", self.ros_bumper_edit)
+        details_form.addRow("Node prefix", self.ros_node_prefix_edit)
+        details_form.addRow("Linear speed (m/s)", self.ros_linear_spin)
+        details_form.addRow("Angular speed (rad/s)", self.ros_angular_spin)
+        details_form.addRow("Grid cell size (m)", self.ros_cell_size_spin)
+        details_form.addRow("Command timeout (s)", self.ros_timeout_spin)
+        details_form.addRow("Turning", self.ros_turn_combo)
+        details_form.addRow("Settle time after a move (s)", self.ros_settle_spin)
+        details_form.addRow(self.ros_return_check)
+        self.ros_details_section = CollapsibleSection(
+            "Topics, speeds and timing", details, expanded=False,
+            subtitle="defaults match the lab setup",
+        )
+        form.addRow(self.ros_details_section)
         self.ros_interface_combo.currentIndexChanged.connect(self._ros_interface_changed)
         return group
 
@@ -260,8 +289,9 @@ class SimulationConfigView(QFrame):
         return self.human_group
 
     def _build_logging_group(self) -> QGroupBox:
-        group = QGroupBox("Logging")
+        group = QGroupBox("Advanced")
         form = QFormLayout(group)
+        form.addRow("ACT-R focus position", self._focus_row)
         self.print_middleman_check = QCheckBox("Print Middleman actions to stdout", group)
         self.print_middleman_check.setChecked(self._current_config.print_middleman)
         form.addRow(self.print_middleman_check)
@@ -269,7 +299,7 @@ class SimulationConfigView(QFrame):
         self.print_agent_actions_check.setChecked(self._current_config.print_agent_actions)
         form.addRow(self.print_agent_actions_check)
         self.experimental_pyactr_boost_check = QCheckBox(
-            "Experimental pyactr performance boost", group
+            "pyactr performance boost (recommended)", group
         )
         self.experimental_pyactr_boost_check.setChecked(
             self._current_config.experimental_pyactr_performance_boost
@@ -288,7 +318,7 @@ class SimulationConfigView(QFrame):
         self.ros_group.setVisible(ros_mode)
         self.virtual_level_combo.setEnabled(True)
         self._virtual_level_changed()
-        self.human_group.setEnabled(not ros_mode)
+        self.human_section.setEnabled(not ros_mode)
         if ros_mode:
             self.human_enabled_check.setChecked(False)
         self._ros_interface_changed()

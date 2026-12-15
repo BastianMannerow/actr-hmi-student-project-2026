@@ -17,11 +17,13 @@ The application opens maximized and uses the ACT-R icon from `assets/` as its pr
 
 ## Main Areas
 
-The navigation at the bottom switches between:
+The window is organised in three layers so that only what is needed now is in view:
 
-- **Simulation**
-- **Agent Analysis**
-- **Multi Simulation Run**
+- **Navigation rail** (left): **Simulate**, **Analyze** (agent model analysis) and **Batch runs** (Multi Simulation Run).
+- **Command bar** (top, always visible): Digital / Real life switch, Start/Restart, Pause, Step (Space), Step/Automatic, speed, live status chips (state, time, agents) and **Export** (history ZIP).
+- **Simulate workspace**: on the left the workflow tabs **Setup → Level editor → Live world**; on the right the **Agent Inspector** (Timeline, Memory, Buffers; the first agent is selected automatically) with **Run until … fires …** (production jump) below it.
+
+Setup shows the frequently used sections (Agents, World, Real-life robots in real mode) expanded; Human player, Advanced (focus position, logging, performance) and the detailed robot topics/speeds/timing are collapsed and keep sensible defaults.
 
 ## Environment
 
@@ -264,7 +266,7 @@ Implementation details and the export schema are documented in [`ASYNC_GRAPH_LOA
 
 ## Digital and Real Life Simulation
 
-The **Simulation Backend** switch in the toolbar selects between
+The **Digital / Real life** switch in the command bar selects between
 
 - **Digital Simulation** — the virtual grid world only, and
 - **Real Life Simulation** — one ROS 2 TurtleBot per ACT-R agent (agent 1 → `/tb1`, agent 2 → `/tb2`, …, as in the former `actr-turtle-bot-simulation` interface).
@@ -279,7 +281,7 @@ Synchronisation with the physical robots:
 - Robot callbacks arrive on ROS threads and are applied in the GUI thread through a queue, never concurrently with an ACT-R step.
 - Pausing does not stop a robot in the middle of a cell; it completes its current move and the agent stays paused.
 
-Robot settings (Configuration tab, visible in Real Life mode): namespace template, iRobot Create `DriveDistance`/`RotateAngle` actions or generic `cmd_vel`, odometry and bumper topics, speeds, cell size, timeout, **robot start heading** (default *up*, like the lab setup), **turning** (*turn, drive, turn back* as in Johannes' controller, or *keep the new heading*), settle time and bump recovery.
+Robot settings (Setup → Real-life robots, visible in Real Life mode; details under *Topics, speeds and timing*): namespace template, iRobot Create `DriveDistance`/`RotateAngle` actions or generic `cmd_vel`, odometry and bumper topics, speeds, cell size, timeout, **robot start heading** (default *up*, like the lab setup), **turning** (*turn, drive, turn back* as in Johannes' controller, or *keep the new heading*), settle time and bump recovery.
 
 **Dry run** simulates the robot timing (rotation and driving at the configured speeds) without ROS. It is useful to check pacing, the robot panel and pause/resume on any computer.
 
@@ -291,7 +293,7 @@ The setup used by Johannes (one PC plus TurtleBot 4s) is: Ubuntu 24.04 (Noble), 
 2. Check the link before starting the GUI: `ros2 topic list` must show e.g. `/tb1/odom`, `/tb1/hazard_detection`, and `ros2 action list` `/tb1/drive_distance`, `/tb1/rotate_angle`. If the robots use another namespace, change the *Namespace template*.
 3. Start the application from the same shell, select **Real Life Simulation** and start.
 
-The Configuration tab can also set the network itself (applied before `rclpy.init`): **ROS domain ID** (`-1` keeps the shell value), **Discovery server** (`IP` or `IP:port`, default port 11811; several servers as in Fast DDS, separated by `;`), **Super client** and **RMW implementation** (Fast DDS is chosen automatically when a discovery server is set). With an empty discovery server, plain DDS multicast discovery is used, which needs no central server but must be allowed by the WLAN.
+Setup can also set the network itself (applied before `rclpy.init`): **ROS domain ID** (`-1` keeps the shell value), **Discovery server** (`IP` or `IP:port`, default port 11811; several servers as in Fast DDS, separated by `;`), **Super client** and **RMW implementation** (Fast DDS is chosen automatically when a discovery server is set). With an empty discovery server, plain DDS multicast discovery is used, which needs no central server but must be allowed by the WLAN.
 
 The **Link** column of the robot panel shows whether odometry arrives (`odom ok`, age in seconds). `no odom yet` almost always means a different domain ID, a wrong discovery server, or a wrong namespace.
 

@@ -83,10 +83,15 @@ class SimulationMainWindow(QMainWindow):
 
         root = QFrame(self)
         root.setObjectName("appRoot")
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(12, 12, 12, 8)
-        root_layout.setSpacing(10)
+        shell_layout = QHBoxLayout(root)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
         self.setCentralWidget(root)
+        main_column = QFrame(root)
+        main_column.setObjectName("mainColumn")
+        root_layout = QVBoxLayout(main_column)
+        root_layout.setContentsMargins(14, 12, 14, 6)
+        root_layout.setSpacing(10)
 
         self.background_task_progress = TaskProgressWidget(self)
         self.statusBar().addWidget(self.background_task_progress, 0)
@@ -97,8 +102,7 @@ class SimulationMainWindow(QMainWindow):
             lambda message: self.statusBar().showMessage(message, 8000)
         )
 
-        root_layout.addWidget(self._build_header())
-        root_layout.addWidget(self._build_toolbar())
+        root_layout.addWidget(self._build_command_bar())
 
         self.content_stack = QStackedWidget(root)
         simulation_tab = QFrame(self.content_stack)
@@ -123,7 +127,8 @@ class SimulationMainWindow(QMainWindow):
         self.content_stack.currentChanged.connect(self._visible_view_changed)
         self.left_tabs.currentChanged.connect(self._visible_view_changed)
         root_layout.addWidget(self.content_stack, 1)
-        root_layout.addWidget(self._build_bottom_navigation())
+        shell_layout.addWidget(self._build_navigation_rail())
+        shell_layout.addWidget(main_column, 1)
 
         self.config_view.reset_requested.connect(
             self._reset_default_settings
@@ -171,17 +176,29 @@ class SimulationMainWindow(QMainWindow):
             and self.left_tabs.currentWidget() is self.environment_view
         )
 
-    def _build_bottom_navigation(self) -> QFrame:
+    def _build_navigation_rail(self) -> QFrame:
+        """Slim vertical rail: the three workspaces, always in the same place."""
         frame = QFrame(self)
-        frame.setObjectName("bottomNavigation")
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.addStretch(1)
+        frame.setObjectName("navRail")
+        frame.setFixedWidth(92)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(8, 14, 8, 14)
+        layout.setSpacing(6)
+        logo = QLabel("ACT-R")
+        logo.setObjectName("railLogo")
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(logo)
+        layout.addSpacing(10)
         self.navigation_group = QButtonGroup(self)
         self.navigation_group.setExclusive(True)
-        self.simulation_nav_button = QPushButton("Simulation", frame)
-        self.analysis_nav_button = QPushButton("Agent Analysis", frame)
-        self.multi_run_nav_button = QPushButton("Multi Simulation Run", frame)
+        self.simulation_nav_button = QPushButton("▶\nSimulate", frame)
+        self.analysis_nav_button = QPushButton("◈\nAnalyze", frame)
+        self.multi_run_nav_button = QPushButton("☰\nBatch runs", frame)
+        tips = (
+            "Run and watch the simulation, inspect agents live",
+            "State graphs, buffer interactions and memory of an agent model",
+            "Run many simulations unattended and compare them",
+        )
         for index, button in enumerate(
             (
                 self.simulation_nav_button,
@@ -189,16 +206,19 @@ class SimulationMainWindow(QMainWindow):
                 self.multi_run_nav_button,
             )
         ):
-            button.setObjectName("navigationButton")
+            button.setObjectName("railButton")
             button.setCheckable(True)
-            button.setMinimumWidth(190)
-            button.setMinimumHeight(42)
+            button.setFixedHeight(64)
+            button.setToolTip(tips[index])
             self.navigation_group.addButton(button, index)
             layout.addWidget(button)
         layout.addStretch(1)
         self.simulation_nav_button.setChecked(True)
         self.navigation_group.idClicked.connect(
             self.content_stack.setCurrentIndex
+        )
+        self.content_stack.currentChanged.connect(
+            lambda index: self.navigation_group.button(index).setChecked(True)
         )
         return frame
 
@@ -217,136 +237,136 @@ class SimulationMainWindow(QMainWindow):
         )
         self.level_editor.layout_changed.connect(self._custom_level_changed)
         self.level_editor.start_requested.connect(self._start_custom_grid)
-        self.left_tabs.addTab(self.environment_view, "Environment")
-        self.left_tabs.addTab(self.config_view, "Configuration")
-        self.left_tabs.addTab(self.level_editor, "Level Editor")
+        # Workflow order: set up → (optionally) draw a level → watch it run.
+        self.left_tabs.setObjectName("workflowTabs")
+        self.left_tabs.addTab(self.config_view, "Setup")
+        self.left_tabs.addTab(self.level_editor, "Level editor")
+        self.left_tabs.addTab(self.environment_view, "Live world")
         self.left_tabs.setCurrentWidget(self.config_view)
 
+        inspector_column = QFrame(splitter)
+        inspector_layout = QVBoxLayout(inspector_column)
+        inspector_layout.setContentsMargins(0, 0, 0, 0)
+        inspector_layout.setSpacing(8)
         self.step_log_view = StepLogView(
             self.tracer,
             self.simulation,
-            splitter,
+            inspector_column,
             task_manager=self.background_tasks,
         )
+        inspector_layout.addWidget(self.step_log_view, 1)
+        inspector_layout.addWidget(self._build_jump_bar())
         splitter.addWidget(self.left_tabs)
-        splitter.addWidget(self.step_log_view)
+        splitter.addWidget(inspector_column)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 7)
         splitter.setSizes([650, 1050])
         return splitter
 
-    def _build_header(self) -> QFrame:
+    def _build_command_bar(self) -> QFrame:
+        """One row: what runs where, transport controls, live status."""
         frame = QFrame(self)
-        frame.setObjectName("header")
+        frame.setObjectName("commandBar")
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(16, 12, 16, 12)
-
-        title = QLabel("ACT-R Multi-Agent Simulation")
-        title.setObjectName("appTitle")
-        layout.addWidget(title)
-        layout.addStretch(1)
-
-        self.state_value = QLabel("Not started")
-        self.state_value.setObjectName("statusValue")
-        self.time_value = QLabel("Time 0.00")
-        self.time_value.setObjectName("statusValue")
-        self.agent_value = QLabel("0 agents")
-        self.agent_value.setObjectName("statusValue")
-        layout.addWidget(self.state_value)
-        layout.addWidget(self.time_value)
-        layout.addWidget(self.agent_value)
-        return frame
-
-    def _build_toolbar(self) -> QFrame:
-        frame = QFrame(self)
-        frame.setObjectName("toolbar")
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(14, 8, 10, 8)
         layout.setSpacing(10)
 
-        backend_group = QFrame(frame)
-        backend_group.setObjectName("controlGroup")
-        backend_layout = QVBoxLayout(backend_group)
-        backend_layout.setContentsMargins(8, 6, 8, 6)
-        backend_layout.setSpacing(5)
-        backend_title = QLabel("Simulation Backend")
-        backend_title.setObjectName("groupTitle")
-        backend_layout.addWidget(backend_title)
         self.backend_toggle = SimulationBackendToggle(
-            self.simulation.config.environment_mode, backend_group
+            self.simulation.config.environment_mode, frame
         )
-        self.backend_toggle.setMinimumWidth(300)
+        self.backend_toggle.setToolTip(
+            "Digital: virtual world only. Real life: each agent drives a TurtleBot."
+        )
         self.backend_toggle.backend_changed.connect(self._backend_toggled)
-        backend_layout.addWidget(self.backend_toggle)
-        layout.addWidget(backend_group)
+        layout.addWidget(self.backend_toggle)
+        layout.addWidget(self._separator(frame))
 
-        execution_group = QFrame(frame)
-        execution_group.setObjectName("controlGroup")
-        execution_layout = QVBoxLayout(execution_group)
-        execution_layout.setContentsMargins(8, 6, 8, 6)
-        execution_layout.setSpacing(6)
-
-        execution_buttons = QHBoxLayout()
-        execution_buttons.setSpacing(7)
-        self.start_button = QPushButton("Start Simulation")
+        self.start_button = QPushButton("▶  Start")
         self.start_button.setObjectName("primaryButton")
+        self.start_button.setMinimumWidth(112)
         self.start_button.clicked.connect(self._start_simulation)
-        execution_buttons.addWidget(self.start_button)
-        self.pause_button = QPushButton("Pause")
+        layout.addWidget(self.start_button)
+        self.pause_button = QPushButton("⏸  Pause")
+        self.pause_button.setMinimumWidth(104)
         self.pause_button.clicked.connect(self._toggle_pause)
-        execution_buttons.addWidget(self.pause_button)
-        self.step_button = QPushButton("Step [Space]")
+        layout.addWidget(self.pause_button)
+        self.step_button = QPushButton("⏭  Step")
+        self.step_button.setToolTip("Execute one step (Space)")
         self.step_button.clicked.connect(self._trigger_step)
-        execution_buttons.addWidget(self.step_button)
-        execution_buttons.addStretch(1)
-        execution_layout.addLayout(execution_buttons)
+        layout.addWidget(self.step_button)
 
-        runtime_controls = QHBoxLayout()
-        runtime_controls.setSpacing(7)
         self.mode_toggle = ExecutionModeToggle(
-            self.simulation.config.execution_mode, execution_group
+            self.simulation.config.execution_mode, frame
         )
-        self.mode_toggle.setMinimumWidth(190)
+        self.mode_toggle.setToolTip(
+            "Step: advance with the Step button or Space. Automatic: run continuously."
+        )
         self.mode_toggle.mode_changed.connect(self._mode_changed)
-        runtime_controls.addWidget(self.mode_toggle)
-        speed_caption = QLabel("Speed")
-        speed_caption.setObjectName("muted")
-        runtime_controls.addWidget(speed_caption)
-        self.speed_slider = QSlider(Qt.Orientation.Horizontal, execution_group)
+        layout.addWidget(self.mode_toggle)
+
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal, frame)
         self.speed_slider.setRange(0, len(SPEED_PRESETS) - 1)
         self.speed_slider.setSingleStep(1)
         self.speed_slider.setPageStep(1)
-        self.speed_slider.setTickInterval(1)
-        self.speed_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.speed_slider.setMinimumWidth(130)
-        self.speed_slider.setMaximumWidth(190)
+        self.speed_slider.setMinimumWidth(90)
+        self.speed_slider.setMaximumWidth(140)
         self.speed_slider.setToolTip(
-            "1/4 Realtime · 1/2 Realtime · Realtime · 2x Realtime · ASAP"
+            "Speed in Automatic mode: 1/4 Realtime · 1/2 Realtime · Realtime · 2x Realtime · ASAP"
         )
         self.speed_value = QLabel("")
-        self.speed_value.setObjectName("statusValue")
-        self.speed_value.setMinimumWidth(94)
+        self.speed_value.setObjectName("chip")
+        self.speed_value.setMinimumWidth(80)
+        self.speed_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.speed_slider.setValue(
             self._speed_index(self.simulation.config.speed_factor)
         )
         self.speed_slider.valueChanged.connect(self._speed_changed)
         self._update_speed_label()
-        runtime_controls.addWidget(self.speed_slider, 1)
-        runtime_controls.addWidget(self.speed_value)
-        execution_layout.addLayout(runtime_controls)
-        layout.addWidget(execution_group, 1)
+        layout.addWidget(self.speed_slider)
+        layout.addWidget(self.speed_value)
 
-        jump_group = QFrame(frame)
-        jump_group.setObjectName("controlGroup")
-        jump_layout = QVBoxLayout(jump_group)
-        jump_layout.setContentsMargins(8, 6, 8, 6)
-        jump_layout.setSpacing(5)
-        jump_title = QLabel("Production Jump")
+        layout.addStretch(1)
+        self.state_value = QLabel("Not started")
+        self.state_value.setObjectName("stateChip")
+        self.state_value.setProperty("state", "idle")
+        self.time_value = QLabel("Time 0.00")
+        self.time_value.setObjectName("chip")
+        self.agent_value = QLabel("0 agents")
+        self.agent_value.setObjectName("chip")
+        layout.addWidget(self.state_value)
+        layout.addWidget(self.time_value)
+        layout.addWidget(self.agent_value)
+
+        self.export_button = QPushButton("⤓  Export")
+        self.export_button.setObjectName("ghostButton")
+        self.export_button.setToolTip(
+            "Save the complete history (timeline, buffers, memory, settings) as ZIP"
+        )
+        self.export_button.clicked.connect(self._export_history)
+        layout.addWidget(self.export_button)
+        return frame
+
+    @staticmethod
+    def _separator(parent) -> QFrame:
+        line = QFrame(parent)
+        line.setObjectName("vSeparator")
+        line.setFixedWidth(1)
+        line.setFixedHeight(30)
+        return line
+
+    def _build_jump_bar(self) -> QFrame:
+        jump_group = QFrame(self)
+        jump_group.setObjectName("jumpBar")
+        jump_controls = QHBoxLayout(jump_group)
+        jump_controls.setContentsMargins(12, 8, 12, 8)
+        jump_title = QLabel("Run until")
         jump_title.setObjectName("groupTitle")
-        jump_layout.addWidget(jump_title)
-        jump_controls = QHBoxLayout()
+        jump_title.setToolTip(
+            "Run automatically until the chosen agent fires the chosen production."
+        )
+        jump_controls.addWidget(jump_title)
         jump_controls.setSpacing(7)
-        agent_label = QLabel("Agent")
+        agent_label = QLabel("agent")
         agent_label.setObjectName("muted")
         jump_controls.addWidget(agent_label)
         self.jump_agent_combo = QComboBox(jump_group)
@@ -355,7 +375,7 @@ class SimulationMainWindow(QMainWindow):
             self._jump_agent_changed
         )
         jump_controls.addWidget(self.jump_agent_combo)
-        production_label = QLabel("Production")
+        production_label = QLabel("fires")
         production_label.setObjectName("muted")
         jump_controls.addWidget(production_label)
         self.jump_input = QComboBox(jump_group)
@@ -378,19 +398,12 @@ class SimulationMainWindow(QMainWindow):
             line_edit.returnPressed.connect(self._trigger_jump)
         self.jump_input.setEnabled(False)
         jump_controls.addWidget(self.jump_input, 1)
-        self.jump_button = QPushButton("Jump")
+        self.jump_button = QPushButton("⤳ Jump")
         self.jump_button.clicked.connect(self._trigger_jump)
         self.jump_button.setEnabled(False)
         jump_controls.addWidget(self.jump_button)
-        jump_layout.addLayout(jump_controls)
-        layout.addWidget(jump_group, 1)
+        return jump_group
 
-        self.export_button = QPushButton("Export History ZIP")
-        self.export_button.setObjectName("exportButton")
-        self.export_button.setMinimumHeight(72)
-        self.export_button.clicked.connect(self._export_history)
-        layout.addWidget(self.export_button)
-        return frame
 
     def set_environment(self, environment: Any) -> None:
         self.environment_view.set_environment(environment)
@@ -470,17 +483,23 @@ class SimulationMainWindow(QMainWindow):
         ):
             state_text = "Waiting for TurtleBots"
         self.state_value.setText(state_text)
+        chip_state = {
+            "running": "running", "paused": "paused", "finished": "done",
+            "stopped": "done",
+        }.get(run_state, "idle")
+        if self.state_value.property("state") != chip_state:
+            self.state_value.setProperty("state", chip_state)
+            self.state_value.style().unpolish(self.state_value)
+            self.state_value.style().polish(self.state_value)
 
-        self.start_button.setText(
-            "Restart Simulation" if initialized else "Start Simulation"
-        )
+        self.start_button.setText("↻  Restart" if initialized else "▶  Start")
         self.pause_button.setEnabled(
             initialized and run_state not in {"finished", "stopped"}
         )
         self.pause_button.setText(
-            "Resume"
+            "▶  Resume"
             if run_state == "paused"
-            else ("Stop Jump" if jumping else "Pause")
+            else ("■  Stop jump" if jumping else "⏸  Pause")
         )
         self.step_button.setEnabled(
             initialized
@@ -714,7 +733,7 @@ class SimulationMainWindow(QMainWindow):
         self._persist_current_settings()
         if self.simulation.initialized:
             self.statusBar().showMessage(
-                "Backend changed. Press Restart Simulation to apply it.", 6000
+                "Backend changed. Press Restart to apply it.", 6000
             )
         elif backend == "ros":
             self.statusBar().showMessage(
@@ -878,7 +897,7 @@ class SimulationMainWindow(QMainWindow):
                 self,
                 "Reset Settings",
                 "Reset the controls to their defaults? The running "
-                "simulation is not restarted until you press Restart Simulation.",
+                "simulation is not restarted until you press Restart.",
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,

@@ -65,8 +65,10 @@ class SimulationBackendToggle(QFrame):
         layout.setSpacing(0)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
-        self.digital_button = QPushButton("Digital Simulation", self)
-        self.real_button = QPushButton("Real Life Simulation", self)
+        self.digital_button = QPushButton("Digital", self)
+        self.real_button = QPushButton("Real life", self)
+        self.digital_button.setToolTip("Digital Simulation: virtual world only")
+        self.real_button.setToolTip("Real Life Simulation: every agent drives a ROS 2 TurtleBot")
         self.digital_button.setToolTip(
             "Run the ACT-R agents in the virtual grid world only."
         )

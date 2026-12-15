@@ -77,9 +77,10 @@ class StepLogView(QFrame):
         agent_layout = QVBoxLayout(agent_panel)
         agent_layout.setContentsMargins(0, 0, 4, 0)
         agent_layout.setSpacing(7)
-        agent_label = QLabel("Agents by type")
+        agent_label = QLabel("Agents")
         agent_label.setObjectName("muted")
         self.agent_tree = AgentTreeWidget(agent_panel)
+        self.agent_tree.auto_expand = True
         self.agent_tree.selection_changed.connect(self._select_agent)
         agent_layout.addWidget(agent_label)
         agent_layout.addWidget(self.agent_tree, 1)
@@ -89,7 +90,7 @@ class StepLogView(QFrame):
         details_layout.setContentsMargins(4, 0, 0, 0)
         details_layout.setSpacing(7)
         self.details_label = QLabel(
-            "Expand an agent type and select a runtime agent"
+            "Start the simulation; the first agent is shown automatically"
         )
         self.details_label.setObjectName("muted")
         details_layout.addWidget(self.details_label)
@@ -102,15 +103,15 @@ class StepLogView(QFrame):
             self.tabs, task_manager=self.task_manager
         )
         self.buffer_page = self._build_buffer_page()
-        self.tabs.addTab(self.timeline_page, "Step Timeline")
-        self.tabs.addTab(self.memory_page, "Declarative Memory")
-        self.tabs.addTab(self.buffer_page, "Buffer History")
+        self.tabs.addTab(self.timeline_page, "Timeline")
+        self.tabs.addTab(self.memory_page, "Memory")
+        self.tabs.addTab(self.buffer_page, "Buffers")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         details_layout.addWidget(self.tabs, 1)
 
         splitter.addWidget(agent_panel)
         splitter.addWidget(details_panel)
-        splitter.setSizes([220, 1000])
+        splitter.setSizes([170, 1000])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         outer.addWidget(splitter, 1)
@@ -511,17 +512,15 @@ class StepLogView(QFrame):
     def _update_summary(self, selected: str | None) -> None:
         if selected:
             buffer_count = len(self._buffer_names)
-            self.summary_label.setText(
-                f"{selected} · {buffer_count} dynamically detected buffers"
-            )
-            self.details_label.setText(
-                f"{selected}: timeline, declarative memory, and buffer histories"
-            )
+            self.summary_label.setText(f"{selected} · {buffer_count} buffers")
+            self.details_label.setVisible(False)
         elif getattr(self.simulation, "agent_list", []):
-            self.summary_label.setText("Select a runtime agent")
-            self.details_label.setText(
-                "Expand an agent type and select a runtime agent"
-            )
+            self.summary_label.setText("Pick an agent on the left")
+            self.details_label.setText("Pick an agent on the left to see what it thinks")
+            self.details_label.setVisible(True)
         else:
-            self.summary_label.setText("Simulation not started")
-            self.details_label.setText("Timeline, memory, and buffers")
+            self.summary_label.setText("Not started")
+            self.details_label.setText(
+                "Press Start; the first agent is shown here automatically"
+            )
+            self.details_label.setVisible(True)
