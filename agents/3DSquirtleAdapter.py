@@ -73,6 +73,8 @@ class Squirtle3DAdapter:
         self.enemy_distance_before: float | None = None
         self.bumped = False
         self.episode_counter = 0
+        self.roam_heading: float | None = None
+        self.roam_steps = 0
         self._pending_production_handoff: str | None = None
         self._pending_imaginal_delay = 0.0
         self._memory_keys: dict[tuple[str, str], Any] = {}
@@ -352,8 +354,9 @@ class Squirtle3DAdapter:
         elif distance > self.COMFORT_DISTANCE:
             action = "forward"
         else:
-            # Comfortable distance reached: stay together and keep watching.
-            action = "turn_left" if self.rng.random() < 0.5 else "turn_right"
+            # Comfortable distance reached: keep roaming randomly as a group.
+            # A step away is corrected by the next approach (cohesion leash).
+            action, _ = self._roam_action(self._pose())
         self._commit_plan(action, "cohesion", bearing)
 
     def _plan_flee(self) -> None:
@@ -396,6 +399,31 @@ class Squirtle3DAdapter:
             action = "forward"
         self._commit_plan(action, "progress", error)
 
+    def _roam_action(self, pose: tuple[float, float, float]) -> tuple[str, float]:
+        """Random roaming with a persistent heading (a few steps at a time).
+
+        Near a wall the new heading points back into the arena, so the
+        agent never grinds along the boundary.
+        """
+        step = self._step_length()
+        blocked = self._clearance(pose[2], step + self.SAFETY_MARGIN + 0.25) < step + self.SAFETY_MARGIN + 0.25
+        if self.roam_heading is None or self.roam_steps <= 0 or (
+            blocked and abs(self._heading_error(pose, self.roam_heading)) <= self.ALIGN_TOLERANCE
+        ):
+            width, depth = self._arena_size()
+            margin = min(pose[0], width - pose[0], pose[1], depth - pose[1])
+            if margin < 0.9 or blocked:
+                centre = math.atan2(depth / 2 - pose[1], width / 2 - pose[0])
+                self.roam_heading = centre + self.rng.uniform(-math.pi / 3, math.pi / 3)
+            else:
+                self.roam_heading = pose[2] + self.rng.uniform(-2.2, 2.2)
+            self.roam_steps = self.rng.randint(3, 7)
+        error = self._heading_error(pose, self.roam_heading)
+        if abs(error) > self.ALIGN_TOLERANCE:
+            return ("turn_left" if error > 0 else "turn_right"), error
+        self.roam_steps -= 1
+        return "forward", error
+
     def _plan_scan_turn(self) -> None:
         action = "turn_left" if self.rng.random() < 0.6 else "turn_right"
         self._commit_plan(action, "contact", 0.0)
@@ -408,12 +436,14 @@ class Squirtle3DAdapter:
             return
         error = self._heading_error(pose, math.atan2(float(track["y"]) - pose[1], float(track["x"]) - pose[0]))
         _, distance = self._relative(pose, float(track["x"]), float(track["y"]))
-        if abs(error) > self.ALIGN_TOLERANCE:
+        if distance <= self.COMFORT_DISTANCE * 2.0:
+            # The partner is probably right behind/beside us: keep roaming;
+            # the estimate drifts away as we move, which pulls us back.
+            action, error = self._roam_action(pose)
+        elif abs(error) > self.ALIGN_TOLERANCE:
             action = "turn_left" if error > 0 else "turn_right"
-        elif distance > self.COMFORT_DISTANCE:
-            action = "forward"
         else:
-            action = "turn_left"
+            action = "forward"
         self._commit_plan(action, "contact", error)
 
     def _plan_avoid_estimate(self) -> None:
