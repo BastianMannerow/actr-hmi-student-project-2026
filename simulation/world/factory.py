@@ -9,6 +9,12 @@ from simulation.world.level_builder import build_level
 
 
 def create_environment(config: Any, agents: list[Any], simulation: Any) -> Environment:
+    if config.virtual_level == "space3d":
+        from simulation.world.space3d import Environment3D, RosEnvironment3D
+
+        if config.environment_mode == "ros":
+            return RosEnvironment3D(agents, simulation=simulation, ros_config=config.ros)
+        return Environment3D(agents, simulation=simulation)
     # In ROS mode the same selected level is retained as a deterministic
     # shadow map for perception, collision checks, inspection, and history.
     matrix = build_level(

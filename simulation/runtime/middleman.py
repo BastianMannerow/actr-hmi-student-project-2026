@@ -49,6 +49,10 @@ class Middleman:
         environment = self.experiment_environment
         if environment is None:
             return [set()], [{}]
+        custom_stimulus = getattr(environment, "agent_stimulus", None)
+        if callable(custom_stimulus):
+            # Gridless worlds (3D arena) publish camera detections instead.
+            return custom_stimulus(agent)
         matrix = environment.level_matrix
         position = environment.find_agent(agent)
         if position is None:
