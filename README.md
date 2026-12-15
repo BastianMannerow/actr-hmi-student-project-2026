@@ -212,7 +212,13 @@ Squirtle reads `visual_stimuli` directly. Its ACT-R model is created without a p
 
 The `space3d` level is a bounded 6 × 6 m arena that contains **only the agents** — no walls inside, no fire, no persons. Agents move continuously (W: 0.30 m forward, S: back, A/D: turn 45°), exactly the primitives a TurtleBot executes. A blocked drive (boundary or another robot) is a bump. The Level Editor is greyed out for this level, the human agent is not available, and fire/heat controls are hidden.
 
-**Groups by colour.** Agents are coloured in pairs: blue, red, green, yellow. Each agent's own colour is its in-group, exactly one colour is hostile (blue ↔ red, green ↔ yellow), the other pair is neutral. In the view the colours are Pokémon: **Schiggy** (blue), **Glumanda** (red), **Bisasam** (green), **Pikachu** (yellow).
+**Groups by colour.** Colours are handed out round-robin per created agent (green, blue, red, yellow, …), so 8 agents are 2 of each colour. The Pokémon are **Bisasam** (green), **Schiggy** (blue), **Glumanda** (red) and **Pikachu** (yellow). The rules are defined in one place, `ENEMY_COLOURS` in `simulation/world/space3d.py`:
+
+- Everyone likes its own colour and yellow (in-group).
+- Hostility is directed: green hates red, red hates blue, blue hates green (out-group). The reverse direction is neutral.
+- Pikachu (yellow) likes only itself and hates all other colours.
+
+In ACT-R the adapter writes these rules as `group_membership` chunks; the self model carries `enemy_colour`, `enemy_scope` (single/all) and `friend_colour`. Pikachu's threat search is `+visual_location> value ~=own screen_y <220`; the others search their one enemy colour. If the own colour is not visible, the agent searches for Pikachu (`SENSE_search_friend`) before falling back to the lost-track memory.
 
 **View.** Painter-based perspective view: drag to orbit, wheel to zoom, double click to reset, *Top view*. Every agent stands on a colour ring with a heading arrow and its camera field of view; trails show the last moves. *Beliefs of …* shows, for one chosen agent, where it believes the others are after losing sight of them (dashed circle, confidence in %).
 
@@ -235,7 +241,7 @@ The `space3d` level is a bounded 6 × 6 m arena that contains **only the agents*
 +visual_location> isa _visuallocation value =colour screen_y <45                   # close?
 ```
 
-- `SENSE` searches for a threat (enemy colour within 2.2 m), then the in-group, then anybody. A failed search (`?visual_location> state error`) falls through to the next one.
+- `SENSE` searches for a threat (enemy colour within 2.2 m), then the own colour, then Pikachu, then anybody. A failed search (`?visual_location> state error`) falls through to the next one.
 - `APPRAISE` encodes the attended object and classifies its colour by retrieval (`group_membership`, `colour_identity`).
 - `LOCATE` asks the vision module for the side (left/ahead/right) and the proximity (close/comfortable/far) of that colour.
 - `DECIDE` picks the action purely by productions (e.g. `outgroup_turn_away_right`, `ingroup_back_off`, `ingroup_approach`) and writes it into the goal.
@@ -248,7 +254,7 @@ pyactr details: the bundled vision module is patched for relative constraints (`
 - **Situational awareness:** every seen agent becomes a track (`agent_track` chunk). After losing sight, its position is extrapolated with damped velocity and its confidence decays. If the in-group is not visible, `AWARE` recalls the most relevant lost track and searches for it; vague estimates are dropped.
 - Group roaming keeps a random roam heading for a few steps.
 
-The State Graph (Agent Analysis) shows 39 goal states and 104 transitions without unreachable productions or dead ends (the arena run is open-ended by design). In 60,000-event runs with 4 agents, same-colour partners usually end up about 0.7–0.9 m apart and hostile pairs 2.4–4 m apart.
+The State Graph (Agent Analysis) shows no unreachable productions or dead ends (the arena run is open-ended by design). With the group rules every hostile pair is neutral in the other direction and Pikachu is liked by those it hates, so the arena produces chasing rather than fixed clusters; same-colour partners still tend to stay closer together than other pairs.
 
 **Wall and contact awareness (both 3D agents).** Contacts reach the model in two ways. On the TurtleBot the hardware bumper (`hazard_detection`) reports them. In the simulation, and as an extra safeguard in real life, a software contact sensor in the arena checks every drive before it happens: a blocked drive is never executed and is reported as a contact. Each contact says what was hit (`wall` with north/south/east/west, `agent`, or `unknown`), on which side (`front` when driving forward, `rear` when reversing) and where it came from (`bumper` or `software`). For a hardware bump the digital twin names the probable obstacle.
 

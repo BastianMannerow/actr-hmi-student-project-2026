@@ -134,7 +134,7 @@ class Squirtle3DNoVisModule:
             "motion_episode",
             "episode_id action reason outcome",
         )
-        actr.chunktype("self_model", "colour enemy_colour pokemon")
+        actr.chunktype("self_model", "colour enemy_colour enemy_scope friend_colour pokemon")
         actr.chunktype(
             "percept",
             "status focus_colour focus_side proximity visible_count",

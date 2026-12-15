@@ -99,11 +99,18 @@ def fix_pyactr() -> None:
             if value is None or value == chunk_used_for_search.EmptyValue():
                 return None
             raw = getattr(value, "values", value)
+            if raw is None:
+                return None
             text = str(raw).strip()
             return text or None
 
+        def slot_negations(name: str) -> set[str]:
+            value = getattr(chunk_used_for_search, name, None)
+            return {str(item) for item in (getattr(value, "negvalues", None) or ())}
+
         constraints = {axis: slot_text(f"screen_{axis}") for axis in ("x", "y")}
         wanted_value = slot_text("value")
+        excluded_values = slot_negations("value")
         attended_flag = extra_tests.get("attended", None)
 
         candidates = []
@@ -118,6 +125,9 @@ def fix_pyactr() -> None:
                     continue
             # Text-value filter (e.g. search for a colour): ``value blue``
             if wanted_value is not None and wanted_value != str(stim_attrs.get("text")):
+                continue
+            # Negated value (e.g. ``value ~=own``: any colour but the own one)
+            if str(stim_attrs.get("text")) in excluded_values:
                 continue
             try:
                 position = (int(stim_attrs["position"][0]), int(stim_attrs["position"][1]))

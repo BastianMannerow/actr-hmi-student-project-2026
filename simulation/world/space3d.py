@@ -21,15 +21,20 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-#: The four group colours. Each agent belongs to one colour (its in-group);
-#: exactly one other colour is hostile (its out-group); the rest are neutral.
-GROUP_COLOURS: tuple[str, ...] = ("blue", "red", "green", "yellow")
-ENEMY_COLOUR: dict[str, str] = {
-    "blue": "red",
-    "red": "blue",
-    "green": "yellow",
-    "yellow": "green",
+#: Group rules (Bastian, Dec 2026). Every agent likes its own colour and
+#: yellow (Pikachu). Hostility is directed: green hates red, red hates blue,
+#: blue hates green. Pikachu (yellow) likes only itself and hates all others.
+#: Colours are handed out round-robin, so 8 agents are 2 of each colour.
+GROUP_COLOURS: tuple[str, ...] = ("green", "blue", "red", "yellow")
+FRIEND_COLOUR = "yellow"
+ENEMY_COLOURS: dict[str, tuple[str, ...]] = {
+    "green": ("red",),
+    "red": ("blue",),
+    "blue": ("green",),
+    "yellow": ("green", "blue", "red"),
 }
+#: Backwards-compatible single-enemy view (first hostile colour).
+ENEMY_COLOUR: dict[str, str] = {colour: enemies[0] for colour, enemies in ENEMY_COLOURS.items()}
 #: Pokémon used to visualise each colour in the 3D view.
 COLOUR_POKEMON: dict[str, str] = {
     "blue": "Schiggy",
@@ -39,13 +44,36 @@ COLOUR_POKEMON: dict[str, str] = {
 }
 
 
+def enemy_colours(colour: str) -> tuple[str, ...]:
+    return ENEMY_COLOURS.get(str(colour), ())
+
+
 def enemy_colour(colour: str) -> str:
-    return ENEMY_COLOUR.get(str(colour), "none")
+    """Single hostile colour, or ``others`` when an agent hates several."""
+    enemies = enemy_colours(colour)
+    if not enemies:
+        return "none"
+    return enemies[0] if len(enemies) == 1 else "others"
+
+
+def friend_colours(colour: str) -> tuple[str, ...]:
+    """Liked colours: the own colour and yellow (yellow likes only itself)."""
+    colour = str(colour)
+    return (colour,) if colour == FRIEND_COLOUR else (colour, FRIEND_COLOUR)
+
+
+def relation(own: str, other: str) -> str:
+    """ingroup / outgroup / neutral of ``other`` from the view of ``own``."""
+    if str(other) in friend_colours(own):
+        return "ingroup"
+    if str(other) in enemy_colours(own):
+        return "outgroup"
+    return "neutral"
 
 
 def colour_for_index(index: int) -> str:
-    """Pair agents per colour (blue, blue, red, red, ...) so in-groups exist."""
-    return GROUP_COLOURS[(index // 2) % len(GROUP_COLOURS)]
+    """Round-robin: green, blue, red, yellow, green, … (equal shares)."""
+    return GROUP_COLOURS[index % len(GROUP_COLOURS)]
 
 
 def normalize_angle(value: float) -> float:
@@ -509,6 +537,7 @@ class Environment3D:
                     "name": str(getattr(agent, "name", "")),
                     "colour": self.colour_of(agent),
                     "enemy_colour": enemy_colour(self.colour_of(agent)),
+                    "enemy_colours": list(enemy_colours(self.colour_of(agent))),
                     "pokemon": COLOUR_POKEMON.get(self.colour_of(agent)),
                     "pose": list(self.poses[id(agent)].as_tuple()),
                     "bumps": self.bump_count.get(str(getattr(agent, "name", "")), 0),

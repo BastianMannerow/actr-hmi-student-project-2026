@@ -30,13 +30,13 @@ from typing import Any
 import pyactr as actr
 
 from simulation.integrations import pyactr_extension
+from simulation.world import space3d
 
 
 class Squirtle3DNoVisModuleAdapter:
     """Adapter for ``agents/3DSquirtleNoVisModule.py`` (class ``Squirtle3DNoVisModule``)."""
 
-    COLOURS = ("blue", "red", "green", "yellow")
-    HOSTILE = {"blue": "red", "red": "blue", "green": "yellow", "yellow": "green"}
+    COLOURS = space3d.GROUP_COLOURS
 
     COMFORT_DISTANCE = 0.75     # preferred distance to in-group members (m)
     TOO_CLOSE = 0.45            # back off below this distance (m)
@@ -64,7 +64,9 @@ class Squirtle3DNoVisModuleAdapter:
         self.agent_construct = None
         self.rng = random.Random()
         self.own_colour = "none"
-        self.enemy_colour = "none"
+        self.enemy_colour = "none"            # single enemy, or "others"
+        self.enemy_colours: frozenset[str] = frozenset()
+        self.friend_colours: frozenset[str] = frozenset()
         self.tracks: dict[str, dict[str, float | str]] = {}
         self.track_serial = 0
         self.attended: dict[str, Any] | None = None
@@ -158,12 +160,13 @@ class Squirtle3DNoVisModuleAdapter:
     def _establish_identity(self) -> None:
         agent = self.agent_construct
         self.own_colour = str(getattr(agent, "group_colour", "blue"))
-        self.enemy_colour = self.HOSTILE.get(self.own_colour, "none")
+        # Group rules live in simulation/world/space3d.py (ENEMY_COLOURS).
+        self.enemy_colour = space3d.enemy_colour(self.own_colour)
+        self.enemy_colours = frozenset(space3d.enemy_colours(self.own_colour))
+        self.friend_colours = frozenset(space3d.friend_colours(self.own_colour))
         for colour in self.COLOURS:
-            is_ingroup = colour == self.own_colour
-            is_outgroup = (not is_ingroup) and colour == self.enemy_colour
-            relation = "ingroup" if is_ingroup else ("outgroup" if is_outgroup else "neutral")
-            valence = "positive" if is_ingroup else ("negative" if is_outgroup else "neutral")
+            relation = self._relation(colour)
+            valence = {"ingroup": "positive", "outgroup": "negative", "neutral": "neutral"}[relation]
             tendency = {"ingroup": "approach", "outgroup": "avoid", "neutral": "ignore"}[relation]
             self._upsert_memory(
                 "group_membership",
@@ -184,6 +187,8 @@ class Squirtle3DNoVisModuleAdapter:
                 isa self_model
                 colour {self.own_colour}
                 enemy_colour {self.enemy_colour}
+                enemy_scope {"all" if len(self.enemy_colours) > 1 else "single"}
+                friend_colour {space3d.FRIEND_COLOUR if self.own_colour != space3d.FRIEND_COLOUR else "none"}
                 pokemon {getattr(agent, 'pokemon', 'Schiggy')}
             """,
         )
@@ -206,7 +211,7 @@ class Squirtle3DNoVisModuleAdapter:
             # are attended first), centred detections slightly preferred.
             def salience(item: dict[str, Any]) -> float:
                 proximity = 1.0 / max(0.2, float(item["distance"]))
-                threat = 0.8 if item["colour"] == self.enemy_colour else 0.0
+                threat = 0.8 if item["colour"] in self.enemy_colours else 0.0
                 centrality = 0.3 * (1.0 - min(1.0, abs(float(item["bearing"])) / math.pi))
                 return proximity + threat + centrality
 
@@ -544,15 +549,15 @@ class Squirtle3DNoVisModuleAdapter:
     def _remember_pre_motion_state(self) -> None:
         self.pose_before = self._pose()
         detections = self._detections()
-        self.ingroup_visible_before = any(item["colour"] == self.own_colour for item in detections)
-        enemies = [item["distance"] for item in detections if item["colour"] == self.enemy_colour]
+        self.ingroup_visible_before = any(item["colour"] in self.friend_colours for item in detections)
+        enemies = [item["distance"] for item in detections if item["colour"] in self.enemy_colours]
         self.enemy_distance_before = min(enemies) if enemies else None
         self.bumped = False
 
     def _evaluate_motion(self) -> None:
         detections = self._detections()
-        ingroup = [item for item in detections if item["colour"] == self.own_colour]
-        enemies = [item["distance"] for item in detections if item["colour"] == self.enemy_colour]
+        ingroup = [item for item in detections if item["colour"] in self.friend_colours]
+        enemies = [item["distance"] for item in detections if item["colour"] in self.enemy_colours]
         enemy_now = min(enemies) if enemies else None
         if self.bumped:
             outcome = "collision"
@@ -695,17 +700,13 @@ class Squirtle3DNoVisModuleAdapter:
         return float(clearance(self.agent_construct, heading, distance))
 
     def _relation(self, colour: str) -> str:
-        if colour == self.own_colour:
-            return "ingroup"
-        if colour == self.enemy_colour:
-            return "outgroup"
-        return "neutral"
+        return space3d.relation(self.own_colour, colour)
 
     def _ingroup_centroid(self) -> tuple[float, float] | None:
         points = [
             (float(track["x"]), float(track["y"]), float(track["confidence"]))
             for track in self.tracks.values()
-            if track["colour"] == self.own_colour and float(track["confidence"]) > self.FORGET_CONFIDENCE
+            if track["colour"] in self.friend_colours and float(track["confidence"]) > self.FORGET_CONFIDENCE
         ]
         total = sum(weight for _, _, weight in points)
         if total <= 0:

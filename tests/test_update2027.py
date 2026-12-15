@@ -36,11 +36,26 @@ class ArenaTest(unittest.TestCase):
         self.agents = _agents(4)
         self.env = Environment3D(self.agents, rng=random.Random(3))
 
-    def test_colours_pair_up_and_have_enemies(self):
+    def test_colours_round_robin_and_group_rules(self):
+        from simulation.world.space3d import relation
+
         colours = [colour_for_index(i) for i in range(8)]
-        self.assertEqual(colours, ["blue", "blue", "red", "red", "green", "green", "yellow", "yellow"])
-        self.assertEqual(enemy_colour("blue"), "red")
-        self.assertEqual(enemy_colour("yellow"), "green")
+        self.assertEqual(colours, ["green", "blue", "red", "yellow"] * 2)
+        # Directed hostility: green → red → blue → green.
+        self.assertEqual(enemy_colour("green"), "red")
+        self.assertEqual(enemy_colour("red"), "blue")
+        self.assertEqual(enemy_colour("blue"), "green")
+        self.assertEqual(enemy_colour("yellow"), "others")
+        self.assertEqual(relation("green", "red"), "outgroup")
+        self.assertEqual(relation("red", "green"), "neutral")
+        # Everybody likes its own colour and Pikachu.
+        for colour in ("green", "blue", "red"):
+            self.assertEqual(relation(colour, colour), "ingroup")
+            self.assertEqual(relation(colour, "yellow"), "ingroup")
+        # Pikachu likes only itself and hates all others.
+        self.assertEqual(relation("yellow", "yellow"), "ingroup")
+        for colour in ("green", "blue", "red"):
+            self.assertEqual(relation("yellow", colour), "outgroup")
         self.assertEqual(set(COLOUR_POKEMON.values()), {"Schiggy", "Glumanda", "Bisasam", "Pikachu"})
 
     def test_arena_contains_only_agents(self):
@@ -182,6 +197,44 @@ class CameraDetectionTest(unittest.TestCase):
         self.assertAlmostEqual(red.distance, 0.10 * focal / 50, delta=0.08)
 
 
+class NegatedVisualSearchTest(unittest.TestCase):
+    def test_pikachu_searches_every_other_colour(self):
+        import pyactr as actr
+        from simulation.integrations import pyactr_extension
+
+        pyactr_extension.fix_pyactr()
+        environment = actr.Environment(focus_position=(320, 0))
+        model = actr.ACTRModel(environment=environment, automatic_visual_search=False)
+        actr.chunktype("probe_self", "state own")
+        model.goal.add(actr.chunkstring(string="isa probe_self state find own yellow"))
+        model.productionstring(name="find_threat", string="""
+            =g>
+            isa probe_self
+            state find
+            own =own
+            ==>
+            =g>
+            isa probe_self
+            state done
+            +visual_location>
+            isa _visuallocation
+            value ~=own
+            screen_y <220
+        """)
+        stimuli = [{
+            "a": {"text": "yellow", "position": (300, 30)},  # own colour, nearest
+            "b": {"text": "red", "position": (100, 90)},     # hostile, near
+            "c": {"text": "blue", "position": (500, 400)},   # hostile, too far
+        }]
+        simulation = model.simulation(
+            environment_process=environment.environment_process,
+            stimuli=stimuli, triggers=[set()], times=5, gui=False, trace=False,
+        )
+        simulation.run(0.2)
+        found = next(iter(simulation._Simulation__buffers["visual_location"]))
+        self.assertEqual((int(found.screen_x.values), int(found.screen_y.values)), (100, 90))
+
+
 class Squirtle3DTest(unittest.TestCase):
     def test_adapter_relation_logic(self):
         module = importlib.import_module("agents.3DSquirtleAdapter")
@@ -190,10 +243,13 @@ class Squirtle3DTest(unittest.TestCase):
             if isinstance(value, type) and value.__module__ == module.__name__
         )
         adapter = adapter_cls()
-        adapter.own_colour, adapter.enemy_colour = "green", "yellow"
+        adapter.own_colour = "green"
         self.assertEqual(adapter._relation("green"), "ingroup")
-        self.assertEqual(adapter._relation("yellow"), "outgroup")
+        self.assertEqual(adapter._relation("yellow"), "ingroup")
+        self.assertEqual(adapter._relation("red"), "outgroup")
         self.assertEqual(adapter._relation("blue"), "neutral")
+        adapter.own_colour = "yellow"
+        self.assertEqual(adapter._relation("blue"), "outgroup")
 
     def test_run_groups_form_and_stay_coherent(self):
         simulation = Simulation(Tracer())

@@ -151,7 +151,7 @@ class Squirtle3D:
             "motion_episode",
             "episode_id action reason outcome",
         )
-        actr.chunktype("self_model", "colour enemy_colour pokemon")
+        actr.chunktype("self_model", "colour enemy_colour enemy_scope friend_colour pokemon")
         actr.chunktype(
             "percept",
             "status focus_colour focus_side proximity visible_count",
@@ -209,7 +209,8 @@ class Squirtle3D:
         The arena publishes every camera detection as a visual object whose
         ``value`` is its colour; ``screen_x`` encodes the bearing (320 =
         straight ahead, smaller = left) and ``screen_y`` the distance in cm.
-        Search order: nearby threat → nearest in-group member → anybody.
+        Search order: nearby threat → nearest own colour → nearest Pikachu
+        (everyone likes yellow) → anybody.
         """
         # The adapter only refreshes the track memory, then returns here.
         self._transition(
@@ -221,11 +222,20 @@ class Squirtle3D:
             "adapter_perceive",
         )
         searches = (
-            # (production, from state, own/enemy binding, request, await state)
-            ("search_threat", "search_threat", "enemy_colour =wanted",
+            # (production, from state, self-model binding, request, await state)
+            # One hostile colour (green→red, red→blue, blue→green):
+            ("search_threat", "search_threat",
+             "enemy_colour =wanted\n                    enemy_scope single",
              f"value =wanted\n                screen_y <{self.FLEE_PX}", "await_threat"),
+            # Pikachu hates every colour but its own:
+            ("search_any_threat", "search_threat",
+             "colour =own\n                    enemy_scope all",
+             f"value ~=own\n                screen_y <{self.FLEE_PX}", "await_threat"),
             ("search_ingroup", "search_ingroup", "colour =wanted",
              "value =wanted\n                screen_y lowest", "await_ingroup"),
+            # Everybody also likes Pikachu (yellow).
+            ("search_friend", "search_friend", "friend_colour =wanted",
+             "value =wanted\n                screen_y lowest", "await_friend"),
         )
         for name, state, binding, request, await_state in searches:
             model.productionstring(
@@ -277,6 +287,7 @@ class Squirtle3D:
         for await_state, name in (
             ("await_threat", "threat_seen"),
             ("await_ingroup", "ingroup_seen"),
+            ("await_friend", "friend_seen"),
             ("await_any", "agent_seen"),
         ):
             model.productionstring(
@@ -310,7 +321,8 @@ class Squirtle3D:
         # Nothing found: fall through to the next search.
         for await_state, name, target_phase, target_state in (
             ("await_threat", "no_threat", self.PHASE_SENSE, "search_ingroup"),
-            ("await_ingroup", "ingroup_not_visible", self.PHASE_AWARE, "adapter_recall"),
+            ("await_ingroup", "own_colour_not_visible", self.PHASE_SENSE, "search_friend"),
+            ("await_friend", "ingroup_not_visible", self.PHASE_AWARE, "adapter_recall"),
             ("await_any", "nobody_visible", self.PHASE_DECIDE, "explore"),
         ):
             model.productionstring(

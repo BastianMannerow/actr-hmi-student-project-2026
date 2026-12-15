@@ -116,7 +116,7 @@ class EnvironmentView(QFrame):
         row = QHBoxLayout(legend)
         row.setContentsMargins(10, 7, 10, 7)
         row.setSpacing(16)
-        from simulation.world.space3d import COLOUR_POKEMON, ENEMY_COLOUR
+        from simulation.world.space3d import COLOUR_POKEMON, ENEMY_COLOURS
 
         def dot(colour: str) -> str:
             return (
@@ -124,12 +124,15 @@ class EnvironmentView(QFrame):
                 f"{COLOUR_POKEMON[colour]}"
             )
 
-        for colour in ("blue", "green"):
+        for colour in ("green", "red", "blue"):
             row.addWidget(QLabel(
-                f"{dot(colour)} <span style='color:#8b93a5'>&nbsp;avoid&nbsp;</span> "
-                f"{dot(ENEMY_COLOUR[colour])}"
+                f"{dot(colour)} <span style='color:#8b93a5'>&nbsp;hates&nbsp;</span> "
+                f"{dot(ENEMY_COLOURS[colour][0])}"
             ))
-        hint = QLabel("Same colour = in-group (stay close) · other pair = neutral")
+        row.addWidget(QLabel(
+            f"{dot('yellow')} <span style='color:#8b93a5'>&nbsp;hates all others</span>"
+        ))
+        hint = QLabel("Everyone likes its own colour and Pikachu")
         hint.setObjectName("muted")
         row.addWidget(hint)
         row.addStretch(1)
