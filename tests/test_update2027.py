@@ -1,0 +1,137 @@
+"""Regression tests for the 2027 update: 3D arena, colour groups, 3DSquirtle."""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import collections
+import importlib
+import math
+import random
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+
+from simulation.config.models import AgentTypeConfig, SimulationConfig
+from simulation.integrations.camera_color_detection import CameraModel, detect_colour_markers
+from simulation.runtime.simulation import Simulation
+from simulation.runtime.tracer import Tracer
+from simulation.world.space3d import (
+    COLOUR_POKEMON,
+    ArenaSettings,
+    Environment3D,
+    Pose3D,
+    colour_for_index,
+    enemy_colour,
+)
+
+
+def _agents(count):
+    return [SimpleNamespace(name=f"A{i}") for i in range(1, count + 1)]
+
+
+class ArenaTest(unittest.TestCase):
+    def setUp(self):
+        self.agents = _agents(4)
+        self.env = Environment3D(self.agents, rng=random.Random(3))
+
+    def test_colours_pair_up_and_have_enemies(self):
+        colours = [colour_for_index(i) for i in range(8)]
+        self.assertEqual(colours, ["blue", "blue", "red", "red", "green", "green", "yellow", "yellow"])
+        self.assertEqual(enemy_colour("blue"), "red")
+        self.assertEqual(enemy_colour("yellow"), "green")
+        self.assertEqual(set(COLOUR_POKEMON.values()), {"Schiggy", "Glumanda", "Bisasam", "Pikachu"})
+
+    def test_arena_contains_only_agents(self):
+        self.assertEqual(self.env.level_matrix, [])
+        self.assertFalse(self.env.supports_level_editor)
+        for agent in self.agents:
+            pose = self.env.pose_of(agent)
+            self.assertTrue(0 < pose.x < self.env.settings.width)
+            self.assertTrue(0 < pose.y < self.env.settings.depth)
+
+    def test_drive_into_wall_is_a_bump_without_movement(self):
+        agent = self.agents[0]
+        self.env.poses[id(agent)] = Pose3D(0.25, 3.0, math.pi)  # facing the west wall
+        moved = self.env.apply_primitive(agent, 0.0, 0.3)
+        self.assertFalse(moved)
+        self.assertAlmostEqual(self.env.pose_of(agent).x, 0.25)
+
+    def test_detection_respects_field_of_view(self):
+        env = Environment3D(_agents(2), settings=ArenaSettings(distance_noise=0.0, bearing_noise=0.0))
+        a, b = env.agents()
+        env.poses[id(a)] = Pose3D(1.0, 3.0, 0.0)
+        env.poses[id(b)] = Pose3D(2.5, 3.0, 0.0)
+        seen = env.simulated_detections(a)
+        self.assertEqual(len(seen), 1)
+        self.assertAlmostEqual(seen[0].distance, 1.5, places=2)
+        env.poses[id(a)] = Pose3D(1.0, 3.0, math.pi)  # looking away
+        self.assertEqual(env.simulated_detections(a), [])
+
+
+class CameraDetectionTest(unittest.TestCase):
+    def test_marker_bearing_and_distance(self):
+        image = np.zeros((240, 320, 3), dtype=np.uint8)
+        image[100:150, 220:240] = (230, 30, 30)   # red marker right of centre
+        camera = CameraModel(horizontal_fov_deg=69.0, marker_height_m=0.10)
+        detections = detect_colour_markers(image, camera)
+        self.assertEqual([d.colour for d in detections], ["red"])
+        red = detections[0]
+        self.assertLess(red.bearing, 0)  # right of centre = negative (left positive)
+        focal = 160 / math.tan(math.radians(34.5))
+        self.assertAlmostEqual(red.distance, 0.10 * focal / 50, delta=0.08)
+
+
+class Squirtle3DTest(unittest.TestCase):
+    def test_adapter_relation_logic(self):
+        module = importlib.import_module("agents.3DSquirtleAdapter")
+        adapter_cls = next(
+            value for value in vars(module).values()
+            if isinstance(value, type) and value.__module__ == module.__name__
+        )
+        adapter = adapter_cls()
+        adapter.own_colour, adapter.enemy_colour = "green", "yellow"
+        self.assertEqual(adapter._relation("green"), "ingroup")
+        self.assertEqual(adapter._relation("yellow"), "outgroup")
+        self.assertEqual(adapter._relation("blue"), "neutral")
+
+    def test_run_groups_form_and_stay_coherent(self):
+        simulation = Simulation(Tracer())
+        simulation.start_simulation(
+            SimulationConfig(
+                virtual_level="space3d",
+                human_agent_enabled=False,
+                agent_type_config={"3DSquirtle": AgentTypeConfig(count=4, print_agent_actions=False)},
+            )
+        )
+        for _ in range(4000):
+            simulation._execute_next_event(notify=False)
+        fired = collections.Counter()
+        for record in simulation.interceptor.iter_all_records():
+            self.assertNotEqual(record.get("type"), "RUNTIME_ERROR", record.get("event"))
+            event = str(record.get("event", ""))
+            if "RULE FIRED" in event:
+                fired[event.split(":", 1)[1].strip().split("_")[0]] += 1
+        for phase in ("IDENTITY", "SENSE", "DECIDE", "MOVE", "OUTCOME", "EVALUATE"):
+            self.assertGreater(fired[phase], 0, phase)
+        self.assertIsNone(simulation.last_error)
+
+    def test_human_agent_rejected_in_3d(self):
+        config = SimulationConfig(virtual_level="space3d", human_agent_enabled=True)
+        with self.assertRaises(ValueError):
+            config.validate()
+
+    def test_goal_state_graph_has_no_dead_ends(self):
+        from simulation.discovery.agent_discovery import AgentDiscovery
+        from simulation.inspection.source_analysis import AgentSourceAnalyzer
+
+        info = next(i for i in AgentDiscovery().discover() if i.name == "3DSquirtle")
+        analysis = AgentSourceAnalyzer().analyze(info)
+        self.assertEqual(analysis.unreachable_productions, [])
+        self.assertEqual(list(analysis.dead_end_states), [])
+        self.assertGreater(len(analysis.transitions), 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
