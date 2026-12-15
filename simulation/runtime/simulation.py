@@ -496,11 +496,31 @@ class Simulation:
         sys.excepthook = hook
 
     def _maybe_collect_garbage(self) -> None:
+        if self.jumping:
+            return  # a jump scans the record list by index; keep it stable
+        self.maintain_memory()
         now = time.monotonic()
         if now - self._last_gc < _GC_INTERVAL_SECONDS:
             return
         self._last_gc = now
         gc.collect()
+
+    def maintain_memory(self, *, force_gc: bool = False) -> int:
+        """Bound RAM for long runs.
+
+        Older trace records and buffer-history entries are moved to a
+        compressed temporary spool on disk (still included in exports). Call
+        only between events, never while a caller holds list indices into
+        ``interceptor.records``. Returns the number of entries moved.
+        """
+        moved = 0
+        compact = getattr(self.interceptor, "compact", None)
+        if callable(compact):
+            moved += int(compact() or 0)
+        moved += int(self.buffer_history.compact() or 0)
+        if force_gc or moved:
+            gc.collect()
+        return moved
 
     def set_execution_mode(self, mode: str) -> None:
         """Switch live between Step and Automatic execution."""

@@ -2,25 +2,74 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
+
+from simulation.runtime.history_spool import HistorySpool
 
 
 class Tracer:
-    """Record global and per-agent ACT-R events in execution order."""
+    """Record global and per-agent ACT-R events in execution order.
+
+    RAM stays bounded in long runs: :meth:`compact` moves the oldest records
+    to a compressed disk spool once ``memory_limit`` is exceeded. The GUI
+    works on the recent in-memory window; :meth:`all_records` returns the
+    complete history (spool + memory) for exports.
+    """
+
+    memory_limit = 120_000
+    memory_keep = 80_000
 
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
         self._records_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.known_agents: set[str] = set()
         self._sequence = 0
+        self._spool = HistorySpool("timeline")
 
     def clear(self) -> None:
         self.records.clear()
         self._records_by_agent.clear()
         self.known_agents.clear()
         self._sequence = 0
+        self._spool.clear()
+
+    @property
+    def archived_count(self) -> int:
+        return self._spool.count
+
+    @property
+    def total_count(self) -> int:
+        return self._spool.count + len(self.records)
+
+    def compact(self) -> int:
+        """Spool the oldest records to disk; return how many were moved.
+
+        Call only between simulation steps (the runtime does), never while a
+        caller holds indices into ``records``.
+        """
+        if len(self.records) <= self.memory_limit:
+            return 0
+        cut = len(self.records) - self.memory_keep
+        old = self.records[:cut]
+        self._spool.append(old)
+        cutoff = int(old[-1]["sequence"])
+        del self.records[:cut]
+        for name, history in list(self._records_by_agent.items()):
+            index = bisect_right(_SequenceView(history), cutoff)
+            if index:
+                # Replace (not mutate) so views detect the trimmed history.
+                self._records_by_agent[name] = history[index:]
+        return cut
+
+    def all_records(self) -> list[dict[str, Any]]:
+        return list(self.iter_all_records())
+
+    def iter_all_records(self) -> Iterator[dict[str, Any]]:
+        yield from self._spool
+        yield from self.records
 
     def trace(self, agent: Any, event: Any) -> list[dict[str, Any]]:
         timestamp = float(getattr(agent, "actr_time", 0.0))
@@ -106,3 +155,16 @@ class Tracer:
 
     def get_logs(self) -> list[dict[str, Any]]:
         return list(self.records)
+
+
+class _SequenceView(Sequence):
+    """Sequence numbers of a record list without copying it (for bisect)."""
+
+    def __init__(self, records: list[dict[str, Any]]) -> None:
+        self._records = records
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __getitem__(self, index):  # type: ignore[override]
+        return int(self._records[index]["sequence"])

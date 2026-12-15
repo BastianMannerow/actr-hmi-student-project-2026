@@ -194,6 +194,8 @@ def execute_multi_run_task(task: dict[str, Any], temp_root: str) -> dict[str, An
         previous_time = 0.0
 
         for event_index in range(max_events):
+            if event_index % 2000 == 0 and event_index:
+                simulation.maintain_memory()  # bounded RAM for long batches
             before_record_count = len(tracer.records)
             execution = simulation._execute_next_event()  # shared runtime executor
             if config.environment_mode == "ros":

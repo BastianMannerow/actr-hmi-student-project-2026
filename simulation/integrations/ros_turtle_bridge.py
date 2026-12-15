@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
 import time
@@ -53,6 +54,7 @@ class _RobotChannel:
     odom_xy: tuple[float, float] | None = None
     odom_yaw: float | None = None
     odom_yaw_origin: float | None = None
+    last_odom_time: float = 0.0
     last_motion_seconds: float = 0.0
     last_drive_sign: float = 1.0
 
@@ -74,6 +76,7 @@ def robot_status_from_channel(name: str, channel: _RobotChannel) -> dict[str, An
         "bumps": channel.bumps,
         "last_error": channel.last_error,
         "last_motion_seconds": channel.last_motion_seconds,
+        "odom_age_s": (now - channel.last_odom_time) if channel.last_odom_time else None,
     }
 
 
@@ -133,7 +136,11 @@ class RosTurtleBridge:
                 ) from exc
 
             self._rclpy = rclpy
+            network = self.config.network_environment() if hasattr(self.config, "network_environment") else {}
             if not rclpy.ok():
+                # Same ROS_DOMAIN_ID / discovery server as the TurtleBots;
+                # must be in place before the DDS participant is created.
+                os.environ.update(network)
                 rclpy.init(args=None)
                 self._owns_context = True
             self._node = rclpy.create_node(self._sanitize(self.config.node_name_prefix))
@@ -666,6 +673,7 @@ class RosTurtleBridge:
                         channel.odom_yaw_origin = yaw
                     channel.odom_yaw = yaw
                     channel.odom_xy = (float(position.x), float(position.y))
+                    channel.last_odom_time = now
 
         return callback
 

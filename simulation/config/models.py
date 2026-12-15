@@ -91,8 +91,19 @@ class RosConfig:
     camera_hfov_deg: float = 69.0
     marker_height_m: float = 0.10
     camera_max_age_s: float = 1.0
+    # Network (Johannes' TurtleBot 4 setup: ROS 2 Jazzy, Fast DDS discovery
+    # server on the robot's RPi4, same ROS_DOMAIN_ID on PC and robot).
+    # Empty / -1 means "keep what the sourced shell already exported".
+    domain_id: int = -1
+    discovery_server: str = ""
+    super_client: bool = True
+    rmw_implementation: str = ""
 
     def validate(self) -> None:
+        if not -1 <= int(self.domain_id) <= 232:
+            raise ValueError("ROS_DOMAIN_ID must be between 0 and 232 (or -1 to keep the shell value).")
+        if self.discovery_server.strip() and " " in self.discovery_server.strip():
+            raise ValueError("Discovery server must look like 192.168.0.10:11811 (no spaces).")
         if self.interface_mode not in {"irobot_actions", "cmd_vel"}:
             raise ValueError("Unknown ROS control interface.")
         if self.initial_heading not in {value for _, value in ROBOT_HEADINGS}:
@@ -142,7 +153,29 @@ class RosConfig:
             camera_hfov_deg=min(170.0, max(10.0, float(payload.get("camera_hfov_deg", 69.0)))),
             marker_height_m=max(0.01, float(payload.get("marker_height_m", 0.10))),
             camera_max_age_s=max(0.05, float(payload.get("camera_max_age_s", 1.0))),
+            domain_id=min(232, max(-1, int(payload.get("domain_id", -1)))),
+            discovery_server=str(payload.get("discovery_server", "")).strip(),
+            super_client=bool(payload.get("super_client", True)),
+            rmw_implementation=str(payload.get("rmw_implementation", "")).strip(),
         )
+
+    def network_environment(self) -> dict[str, str]:
+        """Environment variables that must be set before ``rclpy.init``."""
+        env: dict[str, str] = {}
+        if int(self.domain_id) >= 0:
+            env["ROS_DOMAIN_ID"] = str(int(self.domain_id))
+        server = self.discovery_server.strip()
+        if server:
+            if ":" not in server.split(";")[-1]:
+                server = f"{server}:11811"  # TurtleBot 4 default port
+            env["ROS_DISCOVERY_SERVER"] = server
+            # Discovery server mode is a Fast DDS feature.
+            env["RMW_IMPLEMENTATION"] = self.rmw_implementation.strip() or "rmw_fastrtps_cpp"
+            if self.super_client:
+                env["ROS_SUPER_CLIENT"] = "True"
+        elif self.rmw_implementation.strip():
+            env["RMW_IMPLEMENTATION"] = self.rmw_implementation.strip()
+        return env
 
 
 def _choice(value: Any, options: tuple[tuple[str, str], ...], default: str) -> str:

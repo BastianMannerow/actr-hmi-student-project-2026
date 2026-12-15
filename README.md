@@ -283,6 +283,18 @@ Robot settings (Configuration tab, visible in Real Life mode): namespace templat
 
 **Dry run** simulates the robot timing (rotation and driving at the configured speeds) without ROS. It is useful to check pacing, the robot panel and pause/resume on any computer.
 
+### Connecting to the lab TurtleBot 4s
+
+The setup used by Johannes (one PC plus TurtleBot 4s) is: Ubuntu 24.04 (Noble), ROS 2 **Jazzy** installed from the Debian packages, PC and robots in the same WLAN/LAN, the **same `ROS_DOMAIN_ID`** on PC and robots, and the Fast DDS **discovery server running on each robot's RPi4** (TurtleBot 4 user manual: *Basic setup* and *Networking → Discovery Server*). This application does not install ROS; it joins that network as one more ROS 2 node.
+
+1. On the PC, follow the TurtleBot 4 manual for the discovery server (`turtlebot4-setup` writes `/etc/turtlebot4_discovery/setup.bash` with `ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT` and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`), then `source /opt/ros/jazzy/setup.bash` and that file.
+2. Check the link before starting the GUI: `ros2 topic list` must show e.g. `/tb1/odom`, `/tb1/hazard_detection`, and `ros2 action list` `/tb1/drive_distance`, `/tb1/rotate_angle`. If the robots use another namespace, change the *Namespace template*.
+3. Start the application from the same shell, select **Real Life Simulation** and start.
+
+The Configuration tab can also set the network itself (applied before `rclpy.init`): **ROS domain ID** (`-1` keeps the shell value), **Discovery server** (`IP` or `IP:port`, default port 11811; several servers as in Fast DDS, separated by `;`), **Super client** and **RMW implementation** (Fast DDS is chosen automatically when a discovery server is set). With an empty discovery server, plain DDS multicast discovery is used, which needs no central server but must be allowed by the WLAN.
+
+The **Link** column of the robot panel shows whether odometry arrives (`odom ok`, age in seconds). `no odom yet` almost always means a different domain ID, a wrong discovery server, or a wrong namespace.
+
 ROS scenarios in Multi Simulation Run execute sequentially. ROS dependencies are supplied by the active ROS 2 installation (`rclpy`, `nav_msgs`, `irobot_create_msgs`, `action_msgs`, optionally `geometry_msgs`) and are not installed through `requirements.txt`; the ROS environment itself is not set up by this application.
 
 ## Performance and Long Runs
@@ -294,6 +306,7 @@ Long simulations are protected by:
 - an incrementally maintained retrieval index (previously rebuilt after every memory write, which made long runs progressively slower) and keyed memory upserts in `SquirtleAdapter` — a 4-Squirtle run with 60,000 events now takes about 12 s instead of 71 s
 - recovery of any exception raised by a single agent step: the agent is rebuilt on its absolute ACT-R timeline, the error is recorded as `RUNTIME_ERROR`, and only an agent failing 25 times in a row is removed
 - a guard that pauses the run (instead of terminating the application) if an exception escapes a GUI timer
+- bounded RAM: the step timeline keeps the newest 80,000–120,000 records and each buffer history the newest 2,000–3,000 changes in memory; older entries are moved to a compressed temporary file and are still contained completely in the History Export. A 400,000-event run (4 Squirtles + CountingAgent) stays at about 230 MB instead of growing linearly (previously about 350 MB and rising by 22 MB per 50,000 events)
 - periodic garbage collection while the GUI is idle
 
 ## Multi Simulation Run
