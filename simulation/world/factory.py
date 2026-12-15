@@ -11,7 +11,11 @@ from simulation.world.level_builder import build_level
 def create_environment(config: Any, agents: list[Any], simulation: Any) -> Environment:
     # In ROS mode the same selected level is retained as a deterministic
     # shadow map for perception, collision checks, inspection, and history.
-    matrix = build_level(config.virtual_level, agents)
+    matrix = build_level(
+        config.virtual_level,
+        agents,
+        custom_level=getattr(config, "custom_level", None),
+    )
     if config.environment_mode == "ros":
         environment = RosEnvironment(
             matrix,
@@ -22,6 +26,7 @@ def create_environment(config: Any, agents: list[Any], simulation: Any) -> Envir
         environment = Environment(matrix, simulation=simulation)
     level_labels = {
         "turtle_simulation": "Turtle Simulation",
+        "custom_grid": "Custom Grid",
     }
     environment.level_type = config.virtual_level
     environment.level_name = level_labels.get(config.virtual_level, config.virtual_level)

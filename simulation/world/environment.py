@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional, Tuple
 
-from simulation.world.entities import SpatialAgent, SpatialEntity, Target
+from simulation.world.entities import BurningBush, SpatialAgent, SpatialEntity, Target
 
 
 class Environment:
@@ -39,6 +39,8 @@ class Environment:
         self._render_full_redraw = True
         # Presentation history only. Targets remain in the world and perception.
         self._render_reached_targets: set[tuple[int, int]] = set()
+        # Cells whose fire was stamped out, kept for GUI effects and export.
+        self.extinguished_fires: list[dict[str, Any]] = []
         self._rebuild_indices()
         self._record_render_visits()
         self._update_gui()
@@ -221,8 +223,46 @@ class Environment:
             self._agents_by_name[name] = agent
         self.world_revision += 1
         self._mark_perception_dirty(agent, old_position, new_position)
+        self._stamp_fire_on_exit(agent, old_position)
         self._update_gui()
         return True
+
+    def _stamp_fire_on_exit(self, agent: Any, position: tuple[int, int]) -> None:
+        """Count a drive-through when an agent leaves a burning bush cell.
+
+        Example: fire at (0, 1). The agent drives (0, 0) -> (0, 1) -> (0, 2)
+        (first pass) and back (0, 2) -> (0, 1) -> (0, 0) (second pass); the
+        fire is then extinguished and the cell becomes free ground. Passes of
+        different agents add up.
+        """
+        row, column = position
+        cell = self.level_matrix[row][column]
+        bushes = [item for item in cell if isinstance(item, BurningBush)]
+        if not bushes:
+            return
+        extinguished = False
+        for bush in bushes:
+            if bush.register_pass():
+                cell.remove(bush)
+                extinguished = True
+        if not extinguished:
+            return
+        record = {
+            "position": [row, column],
+            "agent_name": str(getattr(agent, "name", "")),
+            "time": float(getattr(self.simulation, "global_sim_time", 0.0) or 0.0),
+        }
+        self.extinguished_fires.append(record)
+        interceptor = getattr(self.simulation, "interceptor", None)
+        trace = getattr(interceptor, "trace_external", None)
+        if callable(trace):
+            trace(
+                timestamp=record["time"],
+                agent_name=record["agent_name"],
+                event_type="ENVIRONMENT",
+                event=f"FIRE STAMPED OUT at {(row, column)}",
+            )
+        self.mark_static_changed()
 
     def move_agent_top(self, agent: Any) -> bool:
         return self.move_agent(agent, -1, 0)
@@ -268,7 +308,16 @@ class Environment:
         return None
 
 class RosEnvironment(Environment):
-    """ROS-backed environment with a shadow grid for the existing GUI."""
+    """ROS-backed environment with a shadow grid for the existing GUI.
+
+    Every accepted Manual-buffer move is sent to the physical TurtleBot. The
+    agent is held (it executes no further ACT-R events) until the robot has
+    rotated, driven and settled. Only then is the shadow grid updated, so the
+    digital twin can never run ahead of the real robots.
+
+    Bridge callbacks arrive on ROS worker threads and are marshalled onto the
+    simulation thread through ``simulation.post_external_event``.
+    """
 
     backend_name = "ros"
 
@@ -281,18 +330,44 @@ class RosEnvironment(Environment):
         gui: Optional[Any] = None,
     ) -> None:
         super().__init__(level_matrix, gui, simulation=simulation)
-        from simulation.integrations.ros_turtle_bridge import RosTurtleBridge
+        from simulation.integrations.ros_turtle_bridge import (
+            RosTurtleBridge,
+            SimulatedTurtleBridge,
+        )
 
-        self.bridge = RosTurtleBridge(
+        bridge_class = (
+            SimulatedTurtleBridge
+            if bool(getattr(ros_config, "dry_run", False))
+            else RosTurtleBridge
+        )
+        if bridge_class is SimulatedTurtleBridge:
+            self.backend_name = "ros-dry-run"
+        self._pending_moves: dict[str, tuple[Any, int, int]] = {}
+        self.bridge = bridge_class(
             agents=list(getattr(simulation, "agent_list", [])),
             config=ros_config,
-            on_motion_finished=self._motion_finished,
-            on_bump=self._ros_bump,
-            on_error=self._ros_error,
+            on_motion_finished=self._motion_finished_threadsafe,
+            on_error=self._ros_error_threadsafe,
         )
         self.bridge.start()
-        self._pending_moves: dict[str, tuple[Any, int, int]] = {}
 
+    # -- thread marshalling -------------------------------------------------
+    def _post(self, callback: Any, *args: Any) -> None:
+        poster = getattr(self.simulation, "post_external_event", None)
+        if callable(poster):
+            poster(callback, *args)
+        else:
+            callback(*args)
+
+    def _motion_finished_threadsafe(
+        self, agent_name: str, success: bool, bumped: bool = False
+    ) -> None:
+        self._post(self._motion_finished, agent_name, success, bumped)
+
+    def _ros_error_threadsafe(self, agent_name: str, message: str) -> None:
+        self._post(self._ros_error, agent_name, message)
+
+    # -- movement -----------------------------------------------------------
     def move_agent(self, agent: Any, dr: int, dc: int) -> bool:
         position = self.find_agent(agent)
         if position is None:
@@ -316,7 +391,7 @@ class RosEnvironment(Environment):
         self._pending_moves[name] = (agent, dr, dc)
         started = getattr(self.simulation, "external_motion_started", None)
         if callable(started):
-            started(name)
+            started(name, target)
         accepted = self.bridge.move_grid(agent, dr, dc)
         if not accepted:
             self._pending_moves.pop(name, None)
@@ -326,11 +401,24 @@ class RosEnvironment(Environment):
             return False
         return True
 
-    def _motion_finished(self, agent_name: str, success: bool) -> None:
+    def has_pending_motion(self, agent_name: str | None = None) -> bool:
+        if agent_name is None:
+            return bool(self._pending_moves)
+        return str(agent_name) in self._pending_moves
+
+    def robot_status(self) -> list[dict[str, Any]]:
+        snapshot = getattr(self.bridge, "status_snapshot", None)
+        return list(snapshot()) if callable(snapshot) else []
+
+    def _motion_finished(
+        self, agent_name: str, success: bool, bumped: bool = False
+    ) -> None:
         pending = self._pending_moves.pop(agent_name, None)
         if pending is not None and success:
             agent, dr, dc = pending
             Environment.move_agent(self, agent, dr, dc)
+        elif pending is not None and bumped:
+            self.register_bumping(pending[0], reason="ros-bumper")
         finished = getattr(self.simulation, "external_motion_finished", None)
         if callable(finished):
             finished(agent_name, success)
@@ -340,11 +428,10 @@ class RosEnvironment(Environment):
         if callable(callback):
             callback(agent_name, message)
 
-    def _ros_bump(self, agent_name: str) -> None:
-        finder = getattr(self.simulation, "get_agent_by_name", None)
-        agent = finder(agent_name) if callable(finder) else self.agent_by_name(agent_name)
-        if agent is not None:
-            self.register_bumping(agent, reason="ros-bumper")
+    def emergency_stop(self) -> None:
+        cancel = getattr(self.bridge, "cancel_all", None)
+        if callable(cancel):
+            cancel()
 
     def close(self) -> None:
         self.bridge.close()

@@ -15,12 +15,32 @@ SPEED_PRESETS: tuple[tuple[str, float], ...] = (
 )
 
 ENVIRONMENT_MODES: tuple[tuple[str, str], ...] = (
-    ("Virtual Environment", "virtual"),
-    ("ROS Real-life", "ros"),
+    ("Digital Simulation", "virtual"),
+    ("Real Life Simulation (ROS 2 TurtleBots)", "ros"),
 )
 
 VIRTUAL_LEVELS: tuple[tuple[str, str], ...] = (
-    ("Turtle Simulation", "turtle_simulation"),
+    ("Turtle Simulation (random)", "turtle_simulation"),
+    ("Custom Grid (Level Editor)", "custom_grid"),
+)
+
+# Real-life runs must never let cognition outpace the physical robots.  Faster
+# presets are clamped to this value while the ROS backend is active.
+REAL_LIFE_MAX_SPEED_FACTOR = 100.0
+
+# Increment when defaults change in a way that must override persisted values.
+SETTINGS_SCHEMA_VERSION = 2
+
+ROBOT_HEADINGS: tuple[tuple[str, str], ...] = (
+    ("Up / north (Johannes lab setup)", "up"),
+    ("Right / east", "right"),
+    ("Down / south", "down"),
+    ("Left / west", "left"),
+)
+
+TURN_STRATEGIES: tuple[tuple[str, str], ...] = (
+    ("Turn, drive, turn back to start heading (Johannes)", "face_forward"),
+    ("Keep the new heading (fewer rotations)", "keep_heading"),
 )
 
 
@@ -58,10 +78,32 @@ class RosConfig:
     angular_speed: float = 0.65
     cell_size_m: float = 0.30
     command_timeout_s: float = 12.0
+    initial_heading: str = "up"
+    turn_strategy: str = "face_forward"
+    return_on_bump: bool = True
+    dry_run: bool = False
+    settle_time_s: float = 0.25
+    # Network (Johannes' TurtleBot 4 setup: ROS 2 Jazzy, Fast DDS discovery
+    # server on the robot's RPi4, same ROS_DOMAIN_ID on PC and robot).
+    # Empty / -1 means "keep what the sourced shell already exported".
+    domain_id: int = -1
+    discovery_server: str = ""
+    super_client: bool = True
+    rmw_implementation: str = ""
 
     def validate(self) -> None:
+        if not -1 <= int(self.domain_id) <= 232:
+            raise ValueError("ROS_DOMAIN_ID must be between 0 and 232 (or -1 to keep the shell value).")
+        if self.discovery_server.strip() and " " in self.discovery_server.strip():
+            raise ValueError("Discovery server must look like 192.168.0.10:11811 (no spaces).")
         if self.interface_mode not in {"irobot_actions", "cmd_vel"}:
             raise ValueError("Unknown ROS control interface.")
+        if self.initial_heading not in {value for _, value in ROBOT_HEADINGS}:
+            raise ValueError("Unknown initial robot heading.")
+        if self.turn_strategy not in {value for _, value in TURN_STRATEGIES}:
+            raise ValueError("Unknown robot turn strategy.")
+        if self.settle_time_s < 0:
+            raise ValueError("Robot settle time cannot be negative.")
         if self.linear_speed <= 0 or self.angular_speed <= 0:
             raise ValueError("ROS linear and angular speed must be greater than zero.")
         if self.cell_size_m <= 0:
@@ -93,7 +135,39 @@ class RosConfig:
             angular_speed=max(0.001, float(payload.get("angular_speed", 0.65))),
             cell_size_m=max(0.001, float(payload.get("cell_size_m", 0.30))),
             command_timeout_s=max(0.1, float(payload.get("command_timeout_s", 12.0))),
+            initial_heading=_choice(payload.get("initial_heading"), ROBOT_HEADINGS, "up"),
+            turn_strategy=_choice(payload.get("turn_strategy"), TURN_STRATEGIES, "face_forward"),
+            return_on_bump=bool(payload.get("return_on_bump", True)),
+            dry_run=bool(payload.get("dry_run", False)),
+            settle_time_s=max(0.0, float(payload.get("settle_time_s", 0.25))),
+            domain_id=min(232, max(-1, int(payload.get("domain_id", -1)))),
+            discovery_server=str(payload.get("discovery_server", "")).strip(),
+            super_client=bool(payload.get("super_client", True)),
+            rmw_implementation=str(payload.get("rmw_implementation", "")).strip(),
         )
+
+    def network_environment(self) -> dict[str, str]:
+        """Environment variables that must be set before ``rclpy.init``."""
+        env: dict[str, str] = {}
+        if int(self.domain_id) >= 0:
+            env["ROS_DOMAIN_ID"] = str(int(self.domain_id))
+        server = self.discovery_server.strip()
+        if server:
+            if ":" not in server.split(";")[-1]:
+                server = f"{server}:11811"  # TurtleBot 4 default port
+            env["ROS_DISCOVERY_SERVER"] = server
+            # Discovery server mode is a Fast DDS feature.
+            env["RMW_IMPLEMENTATION"] = self.rmw_implementation.strip() or "rmw_fastrtps_cpp"
+            if self.super_client:
+                env["ROS_SUPER_CLIENT"] = "True"
+        elif self.rmw_implementation.strip():
+            env["RMW_IMPLEMENTATION"] = self.rmw_implementation.strip()
+        return env
+
+
+def _choice(value: Any, options: tuple[tuple[str, str], ...], default: str) -> str:
+    text = str(value) if value is not None else default
+    return text if text in {item for _, item in options} else default
 
 
 @dataclass(slots=True)
@@ -102,7 +176,7 @@ class SimulationConfig:
     print_middleman: bool = False
     speed_factor: float = 100.0
     print_agent_actions: bool = True
-    experimental_pyactr_performance_boost: bool = False
+    experimental_pyactr_performance_boost: bool = True
     los: int = 3
     execution_mode: str = "single"
     environment_mode: str = "virtual"
@@ -110,6 +184,7 @@ class SimulationConfig:
     ros: RosConfig = field(default_factory=RosConfig)
     human_agent_enabled: bool = False
     human_agent_name: str = "Human Player"
+    custom_level: dict[str, Any] = field(default_factory=lambda: default_custom_level())
     agent_type_config: dict[str, AgentTypeConfig] = field(
         default_factory=lambda: {
             "CountingAgent": AgentTypeConfig(count=1, print_agent_actions=True),
@@ -119,17 +194,27 @@ class SimulationConfig:
 
     @property
     def height(self) -> int:
-        """Matrix height defined by the selected level builder."""
+        """Matrix height defined by the selected level builder or editor."""
         from simulation.world.level_builder import level_dimensions
 
-        return level_dimensions(self.virtual_level)[0]
+        return level_dimensions(self.virtual_level, self.custom_level)[0]
 
     @property
     def width(self) -> int:
-        """Matrix width defined by the selected level builder."""
+        """Matrix width defined by the selected level builder or editor."""
         from simulation.world.level_builder import level_dimensions
 
-        return level_dimensions(self.virtual_level)[1]
+        return level_dimensions(self.virtual_level, self.custom_level)[1]
+
+    @property
+    def effective_speed_factor(self) -> float:
+        """Speed actually used by the runtime (clamped for real robots)."""
+        speed = float(self.speed_factor)
+        if self.environment_mode == "ros" and (
+            speed < 0 or speed > REAL_LIFE_MAX_SPEED_FACTOR
+        ):
+            return REAL_LIFE_MAX_SPEED_FACTOR
+        return speed
 
     @property
     def stepper(self) -> bool:
@@ -158,6 +243,10 @@ class SimulationConfig:
             raise ValueError("Unknown environment mode.")
         if self.virtual_level not in {value for _, value in VIRTUAL_LEVELS}:
             raise ValueError("Unknown virtual level.")
+        if self.virtual_level == "custom_grid":
+            from simulation.world.level_builder import validate_custom_level
+
+            validate_custom_level(self.custom_level)
         self.ros.validate()
         if self.human_agent_enabled and not self.human_agent_name.strip():
             raise ValueError("The human agent needs a name.")
@@ -188,6 +277,8 @@ class SimulationConfig:
             "environment_mode": self.environment_mode,
             "environment_label": self.environment_label,
             "virtual_level": self.virtual_level,
+            "custom_level": normalize_custom_level(self.custom_level),
+            "settings_schema_version": SETTINGS_SCHEMA_VERSION,
             "ros": self.ros.to_dict(),
             "human_agent_enabled": self.human_agent_enabled,
             "human_agent_name": self.human_agent_name,
@@ -229,14 +320,17 @@ class SimulationConfig:
         if level not in {value for _, value in VIRTUAL_LEVELS}:
             level = "turtle_simulation"
 
+        schema_version = int(payload.get("settings_schema_version", 1) or 1)
+        boost = bool(payload.get("experimental_pyactr_performance_boost", True))
+        if schema_version < 2:
+            # Version 2 turned the pyactr performance overrides on by default.
+            boost = True
         config = cls(
             focus_position=focus_position,
             print_middleman=bool(payload.get("print_middleman", False)),
             speed_factor=speed,
             print_agent_actions=bool(payload.get("print_agent_actions", True)),
-            experimental_pyactr_performance_boost=bool(
-                payload.get("experimental_pyactr_performance_boost", False)
-            ),
+            experimental_pyactr_performance_boost=boost,
             los=max(0, int(payload.get("los", 3))),
             execution_mode=str(payload.get("execution_mode", "single")),
             environment_mode=mode,
@@ -244,6 +338,7 @@ class SimulationConfig:
             ros=RosConfig.from_dict(payload.get("ros")),
             human_agent_enabled=bool(payload.get("human_agent_enabled", False)),
             human_agent_name=str(payload.get("human_agent_name", "Human Player")).strip() or "Human Player",
+            custom_level=normalize_custom_level(payload.get("custom_level")),
             agent_type_config=agent_types,
         )
         if config.execution_mode not in {"single", "automatic"}:
@@ -251,3 +346,62 @@ class SimulationConfig:
         if config.environment_mode == "ros":
             config.human_agent_enabled = False
         return config
+
+
+# ---------------------------------------------------------------------------
+# Custom grid levels (Level Editor)
+# ---------------------------------------------------------------------------
+
+CUSTOM_CELL_CODES: dict[str, str] = {
+    ".": "Free ground",
+    "X": "Wall (burning tree, always blocked)",
+    "B": "Fire (burning bush, passable, stamped out after two passes)",
+    "F": "Person awaiting rescue (fire target)",
+    "A": "Agent start position",
+}
+
+CUSTOM_LEVEL_MIN_SIZE = 3
+CUSTOM_LEVEL_MAX_SIZE = 60
+
+
+def default_custom_level(width: int = 12, height: int = 10) -> dict[str, Any]:
+    """Return a small bordered arena that is immediately playable."""
+    rows: list[str] = []
+    for row in range(height):
+        cells = []
+        for column in range(width):
+            border = row in {0, height - 1} or column in {0, width - 1}
+            cells.append("X" if border else ".")
+        rows.append("".join(cells))
+    grid = [list(row) for row in rows]
+    if width >= 8 and height >= 6:
+        grid[2][2] = "A"
+        grid[height - 3][width - 3] = "F"
+        grid[2][width - 3] = "F"
+        grid[height - 3][2] = "F"
+        grid[height // 2][width // 2] = "B"
+    return {"width": width, "height": height, "rows": ["".join(row) for row in grid]}
+
+
+def normalize_custom_level(payload: Any) -> dict[str, Any]:
+    """Coerce persisted editor data into a rectangular, known-code layout."""
+    if not isinstance(payload, dict):
+        return default_custom_level()
+    try:
+        width = int(payload.get("width", 0))
+        height = int(payload.get("height", 0))
+    except (TypeError, ValueError):
+        return default_custom_level()
+    width = max(CUSTOM_LEVEL_MIN_SIZE, min(CUSTOM_LEVEL_MAX_SIZE, width))
+    height = max(CUSTOM_LEVEL_MIN_SIZE, min(CUSTOM_LEVEL_MAX_SIZE, height))
+    raw_rows = payload.get("rows") or []
+    rows: list[str] = []
+    for row_index in range(height):
+        raw = str(raw_rows[row_index]) if row_index < len(raw_rows) else ""
+        cells = [
+            character if character in CUSTOM_CELL_CODES else "."
+            for character in raw[:width]
+        ]
+        cells.extend("." for _ in range(width - len(cells)))
+        rows.append("".join(cells))
+    return {"width": width, "height": height, "rows": rows}

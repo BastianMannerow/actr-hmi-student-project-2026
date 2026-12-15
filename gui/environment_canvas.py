@@ -1,15 +1,29 @@
 """Cached terrain, one shared GIF decoder and cell-local dynamic repaints."""
 from __future__ import annotations
 from typing import Any
-from PyQt6.QtCore import QRectF, QSize, Qt
-from PyQt6.QtGui import QColor, QFont, QMovie, QPainter, QPen, QPixmap, QRegion
+import math
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
+from PyQt6.QtGui import QColor, QFont, QMovie, QPainter, QPen, QPixmap, QRadialGradient, QRegion
 from PyQt6.QtWidgets import QSizePolicy, QToolTip, QWidget
 from gui.environment_assets import ASSET_DIR
 from gui.environment_symbols import EnvironmentSymbol, draw_environment_symbol, symbol_for_agent, symbol_for_terrain
 
+# Simulated seconds until the purely visual heat reaches its maximum.
+HEAT_RAMP_SECONDS = 300.0
+HEAT_STEPS = 60
+
+
+def heat_level_for_time(seconds: float) -> float:
+    """Smoothly rising, saturating heat in [0, 1] (visual only)."""
+    progress = max(0.0, float(seconds)) / HEAT_RAMP_SECONDS
+    return 1.0 - math.exp(-2.2 * progress)
+
+
 class GridCanvas(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._heat_level = 0.0
+        self._heat_enabled = True
         self.environment: Any | None = None
         self._grid_rect = QRectF()
         self._cell_size = 0.
@@ -64,7 +78,23 @@ class GridCanvas(QWidget):
         self._reached_targets.update(self._target_cells.intersection(positions))
         return self._reached_targets - previous
 
+    def set_heat_enabled(self, enabled: bool) -> None:
+        self._heat_enabled = bool(enabled)
+        self.update()
+
+    def _current_heat(self) -> float:
+        simulation = getattr(self.environment, 'simulation', None)
+        seconds = float(getattr(simulation, 'global_sim_time', 0.0) or 0.0)
+        level = heat_level_for_time(seconds)
+        return round(level * HEAT_STEPS) / HEAT_STEPS
+
     def refresh_from_environment(self) -> None:
+        heat = self._current_heat()
+        if heat != self._heat_level:
+            # The overlay covers the whole grid: repaint fully on a visible
+            # heat step so partially repainted cells never show old tints.
+            self._heat_level = heat
+            self.update()
         reached = self._sync_reached_targets()
         consume = getattr(self.environment, 'consume_render_changes', None)
         dirty = consume() if callable(consume) else None
@@ -158,9 +188,49 @@ class GridCanvas(QWidget):
             rect = self._cell_rect(cell)
             if region.intersects(rect.toAlignedRect()):
                 draw_environment_symbol(painter, rect, EnvironmentSymbol.FIRE_TARGET)
+        if self._heat_enabled and self._heat_level > 0:
+            self._paint_heat(painter)
         for cell, agents in occupants.items():
             rect = self._cell_rect(cell)
             if region.intersects(rect.toAlignedRect()): self._draw_occupants(painter, rect, agents)
+        if self._heat_enabled:
+            self._paint_heat_gauge(painter)
+
+    def _paint_heat(self, painter: QPainter) -> None:
+        """Warm air tint and fire glows that grow over time (visual only)."""
+        heat = self._heat_level
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.fillRect(self._grid_rect, QColor(255, 96, 24, int(18 + 72 * heat)))
+        radius = self._cell_size * (1.1 + 2.6 * heat)
+        for row, column in self._fire_cells:
+            rect = self._cell_rect((row, column))
+            center = rect.center()
+            gradient = QRadialGradient(center, radius)
+            gradient.setColorAt(0.0, QColor(255, 170, 40, int(40 + 120 * heat)))
+            gradient.setColorAt(0.55, QColor(255, 80, 20, int(25 + 60 * heat)))
+            gradient.setColorAt(1.0, QColor(255, 60, 0, 0))
+            painter.setBrush(gradient)
+            painter.drawEllipse(center, radius, radius)
+        painter.restore()
+
+    def _paint_heat_gauge(self, painter: QPainter) -> None:
+        heat = self._heat_level
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bar = QRectF(10, 4, 130, 10)
+        painter.setPen(QPen(QColor('#68828b'), 1))
+        painter.setBrush(QColor('#0b141b'))
+        painter.drawRoundedRect(bar, 4, 4)
+        fill = QRectF(bar.left() + 1, bar.top() + 1, (bar.width() - 2) * max(0.02, heat), bar.height() - 2)
+        color = QColor.fromHsvF(max(0.0, 0.14 - 0.14 * heat), 0.9, 1.0)
+        painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(color)
+        painter.drawRoundedRect(fill, 3, 3)
+        font = QFont(self.font()); font.setPixelSize(10); painter.setFont(font)
+        painter.setPen(QColor('#fde68a'))
+        painter.drawText(QRectF(bar.right() + 6, 0, 140, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                         f'Heat {22 + 58 * heat:.0f} °C')
+        painter.restore()
 
     def _build_static_cache(self, matrix) -> QPixmap:
         pixmap = QPixmap(self.size()); pixmap.fill(QColor('#0b141b'))

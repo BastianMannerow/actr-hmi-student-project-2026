@@ -169,6 +169,12 @@ class JumpProgressDialog(QDialog):
 
     def _fired_productions(self) -> list[str]:
         records = getattr(self.tracer, "records", ())
+        # Old records may have been spooled to disk; continue from what is
+        # still in memory instead of indexing past the end.
+        archived = int(getattr(self.tracer, "archived_count", 0) or 0)
+        if archived != getattr(self, "_seen_archived", 0):
+            self._scan_index = max(0, self._scan_index - (archived - getattr(self, "_seen_archived", 0)))
+            self._seen_archived = archived
         end = len(records)
         while self._scan_index < end:
             record = records[self._scan_index]

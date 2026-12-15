@@ -1101,15 +1101,33 @@ class SquirtleAdapter:
         new_chunk,
     ) -> None:
         memory = pyactr_extension.get_declarative_memory(self.agent_construct)
-        for existing in list(memory.keys()):
-            if getattr(existing, "typename", None) != chunk_type:
-                continue
-            if self._chunk_slot(existing, key_slot) == str(key_value):
-                try:
-                    del memory[existing]
-                except (KeyError, TypeError):
-                    pass
+        # Keyed lookup instead of scanning the whole declarative memory on
+        # every write: the scan grew linearly with memory size and slowed
+        # long simulations down considerably.
+        index = self._memory_key_index(memory, chunk_type, key_slot)
+        existing = index.get(str(key_value))
+        if existing is not None:
+            try:
+                del memory[existing]
+            except (KeyError, TypeError):
+                pass
         pyactr_extension.add_to_declarative_memory(self.agent_construct, new_chunk)
+        index[str(key_value)] = new_chunk
+
+    def _memory_key_index(self, memory, chunk_type: str, key_slot: str) -> dict:
+        indices = self.__dict__.setdefault("_memory_key_indices", {})
+        signature = (id(memory), chunk_type, key_slot)
+        index = indices.get(signature)
+        if index is None:
+            index = {}
+            for existing in list(memory.keys()):
+                if getattr(existing, "typename", None) != chunk_type:
+                    continue
+                value = self._chunk_slot(existing, key_slot)
+                if value is not None:
+                    index[value] = existing
+            indices[signature] = index
+        return index
 
     @staticmethod
     def _chunk_slot(chunk, slot: str) -> str | None:

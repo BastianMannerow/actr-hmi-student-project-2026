@@ -194,13 +194,19 @@ def execute_multi_run_task(task: dict[str, Any], temp_root: str) -> dict[str, An
         previous_time = 0.0
 
         for event_index in range(max_events):
+            if event_index % 2000 == 0 and event_index:
+                simulation.maintain_memory()  # bounded RAM for long batches
             before_record_count = len(tracer.records)
             execution = simulation._execute_next_event()  # shared runtime executor
             if config.environment_mode == "ros":
-                wait_deadline = time.monotonic() + config.ros.command_timeout_s * 2.5
-                while simulation.run_state == "external_motion" and time.monotonic() < wait_deadline:
-                    time.sleep(0.05)
-                if simulation.run_state == "external_motion":
+                # Robot feedback arrives on worker threads; apply it here and
+                # wait while every agent is held by a moving robot.
+                simulation.pump_external_events()
+                wait_deadline = time.monotonic() + config.ros.command_timeout_s * 4.0
+                while simulation.waiting_for_robots and time.monotonic() < wait_deadline:
+                    time.sleep(0.02)
+                    simulation.pump_external_events()
+                if simulation.waiting_for_robots:
                     raise TimeoutError("ROS movement did not finish before the batch timeout.")
             result["event_count"] = event_index + 1
             current_time = float(simulation.global_sim_time)
@@ -226,7 +232,7 @@ def execute_multi_run_task(task: dict[str, Any], temp_root: str) -> dict[str, An
 
             _pace_simulation(
                 simulated_delta=max(0.0, current_time - previous_time),
-                speed_factor=float(task.get("speed_factor", -1.0)),
+                speed_factor=config.effective_speed_factor,
             )
             previous_time = current_time
 

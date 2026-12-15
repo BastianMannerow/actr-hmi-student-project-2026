@@ -18,18 +18,75 @@ def _touch(memory: Any) -> None:
     ) + 1
 
 
+def _chunk_index_entries(chunk: Any) -> tuple[str, list[tuple[str, Any]]]:
+    typename = str(getattr(chunk, "typename", ""))
+    entries: list[tuple[str, Any]] = []
+    try:
+        for slot_name, raw_value in chunk:
+            value = _slot_value(raw_value)
+            if value is not None:
+                entries.append((str(slot_name), value))
+    except Exception:
+        pass
+    return typename, entries
+
+
+def _index_is_current(memory: Any) -> bool:
+    return getattr(memory, "_experimental_perf_index_revision", None) == int(
+        getattr(memory, "_experimental_perf_revision", 0)
+    )
+
+
+def _index_add(memory: Any, chunk: Any) -> None:
+    typename, entries = _chunk_index_entries(chunk)
+    memory._experimental_perf_type_index.setdefault(typename, set()).add(chunk)
+    slot_index = memory._experimental_perf_slot_index
+    for key in entries:
+        slot_index.setdefault(key, set()).add(chunk)
+
+
+def _index_remove(memory: Any, chunk: Any) -> None:
+    typename, entries = _chunk_index_entries(chunk)
+    members = memory._experimental_perf_type_index.get(typename)
+    if members is not None:
+        members.discard(chunk)
+    slot_index = memory._experimental_perf_slot_index
+    for key in entries:
+        members = slot_index.get(key)
+        if members is not None:
+            members.discard(chunk)
+            if not members:
+                slot_index.pop(key, None)
+
+
 def indexed_setitem(self, key, time):
+    """Store a chunk and keep the retrieval index up to date incrementally.
+
+    Rebuilding the whole index after every adapter write made retrieval cost
+    grow linearly with declarative memory and slowed long runs down. New
+    chunks are now added to the existing index in O(slots).
+    """
     if _ORIGINAL_SETITEM is None:
         raise RuntimeError("Declarative performance override was not initialized.")
+    was_current = _index_is_current(self)
+    is_new = key not in self
     _ORIGINAL_SETITEM(self, key, time)
     _touch(self)
+    if was_current:
+        if is_new:
+            _index_add(self, key)
+        self._experimental_perf_index_revision = self._experimental_perf_revision
 
 
 def indexed_delitem(self, key):
     if _ORIGINAL_DELITEM is None:
         raise RuntimeError("Declarative performance override was not initialized.")
+    was_current = _index_is_current(self)
     _ORIGINAL_DELITEM(self, key)
     _touch(self)
+    if was_current:
+        _index_remove(self, key)
+        self._experimental_perf_index_revision = self._experimental_perf_revision
 
 
 def _slot_value(value: Any) -> Any | None:
@@ -44,29 +101,18 @@ def _slot_value(value: Any) -> Any | None:
 
 def _ensure_index(
     memory: Any,
-) -> tuple[dict[str, tuple[Any, ...]], dict[tuple[str, Any], frozenset[Any]]]:
-    revision = int(getattr(memory, "_experimental_perf_revision", 0))
-    cached_revision = getattr(memory, "_experimental_perf_index_revision", None)
-    if cached_revision == revision:
+) -> tuple[dict[str, set[Any]], dict[tuple[str, Any], set[Any]]]:
+    if _index_is_current(memory):
         return memory._experimental_perf_type_index, memory._experimental_perf_slot_index
 
-    by_type: dict[str, list[Any]] = defaultdict(list)
-    by_slot: dict[tuple[str, Any], set[Any]] = defaultdict(set)
+    memory._experimental_perf_type_index = {}
+    memory._experimental_perf_slot_index = {}
     for chunk in memory:
-        by_type[str(getattr(chunk, "typename", ""))].append(chunk)
-        try:
-            for slot_name, raw_value in chunk:
-                value = _slot_value(raw_value)
-                if value is not None:
-                    by_slot[(str(slot_name), value)].add(chunk)
-        except Exception:
-            continue
-    type_index = {name: tuple(values) for name, values in by_type.items()}
-    slot_index = {key: frozenset(values) for key, values in by_slot.items()}
-    memory._experimental_perf_type_index = type_index
-    memory._experimental_perf_slot_index = slot_index
-    memory._experimental_perf_index_revision = revision
-    return type_index, slot_index
+        _index_add(memory, chunk)
+    memory._experimental_perf_index_revision = int(
+        getattr(memory, "_experimental_perf_revision", 0)
+    )
+    return memory._experimental_perf_type_index, memory._experimental_perf_slot_index
 
 
 def _candidates(memory: Any, query: Any, *, partial_matching: bool) -> Iterable[Any]:

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import heapq
 import os
+import queue
 import sys
+import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +28,11 @@ from simulation.world.factory import create_environment
 from simulation.world.human_agent import HumanAgent
 from simulation.runtime.middleman import Middleman
 from simulation.inspection.buffer_history import BufferHistoryRecorder
-from simulation.config.models import SPEED_PRESETS, SimulationConfig
+from simulation.config.models import (
+    REAL_LIFE_MAX_SPEED_FACTOR,
+    SPEED_PRESETS,
+    SimulationConfig,
+)
 from simulation.config.settings_store import SimulationSettingsStore
 from simulation.export.history_export import SimulationHistoryExporter
 from pyactr_overrides import manager as pyactr_performance
@@ -32,6 +40,12 @@ from pyactr_overrides import manager as pyactr_performance
 
 _TIME_EPSILON = 1e-9
 _MAX_CONSECUTIVE_ZERO_TIME_EVENTS = 1000
+# An agent whose pyactr simulation fails this many times in a row without a
+# single successful event in between is removed instead of looping forever.
+_MAX_CONSECUTIVE_AGENT_FAILURES = 25
+# Long-running GUI sessions periodically run a full garbage collection while
+# the simulation is otherwise idle (seconds of wall-clock time).
+_GC_INTERVAL_SECONDS = 120.0
 
 
 class Simulation:
@@ -58,10 +72,16 @@ class Simulation:
         self._schedule_versions: dict[int, int] = {}
         self._schedule_serial = 0
         self.human_agent: HumanAgent | None = None
+        # Real-life synchronisation: per-agent holds while a robot moves.
+        self._motion_holds: dict[str, dict[str, Any]] = {}
+        self._external_events: "queue.SimpleQueue[tuple[Any, tuple[Any, ...]]]" = queue.SimpleQueue()
+        self._main_thread = threading.get_ident()
+        self._external_pump_timer: QTimer | None = None
+        self._last_gc = time.monotonic()
+        self.real_life_wall_started: float | None = None
         self.actr_environment: Any | None = None
         self.middleman: Middleman | None = None
         self.game_environment: Environment | None = None
-        self._external_motion_previous_state: str | None = None
 
         self.qt_app = None
         self.main_window: SimulationMainWindow | None = None
@@ -103,6 +123,14 @@ class Simulation:
         self._gui_notify_timer = QTimer()
         self._gui_notify_timer.setSingleShot(True)
         self._gui_notify_timer.timeout.connect(self._flush_gui_notification)
+        # ROS callbacks are queued from worker threads and applied here, in
+        # the Qt thread, so robot feedback never touches Qt or pyactr state
+        # concurrently with an ACT-R step.
+        self._external_pump_timer = QTimer()
+        self._external_pump_timer.setInterval(25)
+        self._external_pump_timer.timeout.connect(self._external_pump_tick)
+        self._external_pump_timer.start()
+        self._install_exception_guard()
 
         self.main_window = SimulationMainWindow(
             tracer=self.interceptor,
@@ -121,9 +149,19 @@ class Simulation:
             except Exception:
                 pass
         self.config = config
-        pyactr_performance.configure(
-            config.experimental_pyactr_performance_boost
-        )
+        try:
+            pyactr_performance.configure(
+                config.experimental_pyactr_performance_boost
+            )
+        except Exception as exc:
+            # Never block a run because the optional overrides do not fit the
+            # bundled pyactr; fall back to the reference implementation.
+            pyactr_performance.configure(False)
+            config.experimental_pyactr_performance_boost = False
+            self.last_error = (
+                "pyactr performance overrides disabled: "
+                f"{type(exc).__name__}: {exc}"
+            )
         if self.settings_store is not None:
             self.settings_store.save(config)
         self._mirror_config_attributes()
@@ -137,10 +175,16 @@ class Simulation:
         self._schedule_versions.clear()
         self._schedule_serial = 0
         self.human_agent = None
+        self._motion_holds.clear()
+        self._drain_external_events(discard=True)
+        self.real_life_wall_started = (
+            time.monotonic() if config.environment_mode == "ros" else None
+        )
         self.interceptor.clear()
         self.buffer_history.clear()
         self.agent_type_returner.clear_cache()
-        self.last_error = None
+        if not str(self.last_error or "").startswith("pyactr performance"):
+            self.last_error = None
         self.jump_target = None
         self.jump_agent_name = None
 
@@ -269,44 +313,132 @@ class Simulation:
             self.notify_gui()
         return moved
 
-    def external_motion_started(self, agent_name: str) -> None:
-        """Pause automatic cognitive execution while a physical robot is moving."""
+    # ------------------------------------------------------------------
+    # Real-life (ROS) synchronisation
+    # ------------------------------------------------------------------
+    def post_external_event(self, callback: Any, *args: Any) -> None:
+        """Thread-safe entry point for robot callbacks.
+
+        Calls from the simulation thread run immediately; calls from ROS
+        worker threads are queued and applied by :meth:`pump_external_events`.
+        """
+        if threading.get_ident() == self._main_thread:
+            callback(*args)
+            return
+        self._external_events.put((callback, args))
+
+    def pump_external_events(self) -> int:
+        """Apply queued robot feedback in the simulation thread."""
+        processed = 0
+        while True:
+            try:
+                callback, args = self._external_events.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                callback(*args)
+            except Exception as exc:
+                self.last_error = (
+                    f"Robot feedback could not be applied: {type(exc).__name__}: {exc}"
+                )
+        return processed
+
+    def _drain_external_events(self, *, discard: bool) -> None:
+        if discard:
+            while True:
+                try:
+                    self._external_events.get_nowait()
+                except queue.Empty:
+                    return
+        self.pump_external_events()
+
+    def _external_pump_tick(self) -> None:
+        try:
+            if self.pump_external_events():
+                self.notify_gui()
+            self._maybe_collect_garbage()
+        except Exception as exc:  # pragma: no cover - defensive
+            self.last_error = f"{type(exc).__name__}: {exc}"
+
+    @property
+    def waiting_for_robots(self) -> bool:
+        """True when every remaining ACT-R agent waits for its robot."""
+        if not self._motion_holds or not self.agent_list:
+            return False
+        return all(agent.name in self._motion_holds for agent in self.agent_list)
+
+    def motion_holds(self) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        return {
+            name: {**hold, "elapsed": now - float(hold.get("started", now))}
+            for name, hold in self._motion_holds.items()
+        }
+
+    def is_agent_held(self, agent: Any) -> bool:
+        return str(getattr(agent, "name", "")) in self._motion_holds
+
+    def external_motion_started(
+        self, agent_name: str, target_cell: tuple[int, int] | None = None
+    ) -> None:
+        """Hold one agent while its physical robot turns and drives.
+
+        Only this agent stops executing ACT-R events; other agents continue.
+        Pause/Resume stays fully under user control and is not overwritten
+        when the robot arrives.
+        """
         if self.config.environment_mode != "ros":
             return
-        self._external_motion_previous_state = self.run_state
-        if self._auto_timer is not None:
-            self._auto_timer.stop()
-        if self._jump_timer is not None:
-            self._jump_timer.stop()
-        self.run_state = "external_motion"
+        self._motion_holds[str(agent_name)] = {
+            "started": time.monotonic(),
+            "actr_time": float(self.global_sim_time),
+            "target_cell": target_cell,
+        }
         self.interceptor.trace_external(
             timestamp=self.global_sim_time,
             agent_name=agent_name,
             event_type="ROS",
-            event="MOTION STARTED",
+            event=(
+                f"MOTION STARTED -> {target_cell}"
+                if target_cell is not None
+                else "MOTION STARTED"
+            ),
         )
         self.notify_gui()
 
     def external_motion_finished(self, agent_name: str, success: bool) -> None:
-        """Resume the mode that was active before the physical movement."""
+        """Release the agent once the robot has arrived (or failed)."""
         if self.config.environment_mode != "ros":
             return
+        hold = self._motion_holds.pop(str(agent_name), None)
+        duration = (
+            time.monotonic() - float(hold.get("started", time.monotonic()))
+            if hold
+            else 0.0
+        )
         self.interceptor.trace_external(
             timestamp=self.global_sim_time,
             agent_name=agent_name,
             event_type="ROS",
-            event="MOTION FINISHED" if success else "MOTION FAILED",
+            event=(
+                f"MOTION FINISHED after {duration:.2f}s"
+                if success
+                else f"MOTION FAILED after {duration:.2f}s"
+            ),
         )
-        previous = self._external_motion_previous_state or "running"
-        self._external_motion_previous_state = None
-        if previous == "jumping" and self.jumping:
-            self.run_state = "jumping"
-            if self._jump_timer is not None:
-                self._jump_timer.start(0)
-        else:
-            self.run_state = "running" if previous not in {"paused", "finished"} else previous
-            if self.run_state == "running" and self.execution_mode == "automatic":
-                self._schedule_automatic_step()
+        agent = self._agents_by_name.get(str(agent_name))
+        if agent is not None:
+            agent.mark_perception_dirty()
+            self._schedule_agent(agent)
+        if self.jumping and self._jump_timer is not None and not self._jump_timer.isActive():
+            self._jump_timer.start(0)
+        elif (
+            self.run_state == "running"
+            and self.execution_mode == "automatic"
+            and self._auto_timer is not None
+            and not self._auto_timer.isActive()
+        ):
+            self._schedule_automatic_step()
         self.notify_gui()
 
     def external_motion_error(self, agent_name: str, message: str) -> None:
@@ -319,6 +451,76 @@ class Simulation:
             event=message,
         )
         self.notify_gui()
+
+    def emergency_stop_robots(self) -> None:
+        """Pause cognition and cancel every running robot goal."""
+        self.pause()
+        stop = getattr(self.game_environment, "emergency_stop", None)
+        if callable(stop):
+            stop()
+
+    def _effective_speed_factor(self) -> float:
+        speed = float(self.speed_factor)
+        if self.config.environment_mode == "ros" and (
+            speed < 0 or speed > REAL_LIFE_MAX_SPEED_FACTOR
+        ):
+            return REAL_LIFE_MAX_SPEED_FACTOR
+        return speed
+
+    # ------------------------------------------------------------------
+    # Robustness helpers
+    # ------------------------------------------------------------------
+    def _install_exception_guard(self) -> None:
+        """Keep the GUI alive if an exception escapes a Qt slot.
+
+        PyQt6 aborts the whole process on unhandled exceptions in slots.
+        Long simulations must survive single faulty events, so the error is
+        logged, the run is paused and the user can inspect and resume it.
+        """
+        previous = sys.excepthook
+
+        def hook(exc_type, exc, tb):
+            if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+                previous(exc_type, exc, tb)
+                return
+            traceback.print_exception(exc_type, exc, tb)
+            self.last_error = f"Unexpected {exc_type.__name__}: {exc} (simulation paused)"
+            try:
+                if self.initialized and self.run_state in {"running", "jumping"}:
+                    self.pause()
+                else:
+                    self.notify_gui(force=True)
+            except Exception:
+                pass
+
+        sys.excepthook = hook
+
+    def _maybe_collect_garbage(self) -> None:
+        if self.jumping:
+            return  # a jump scans the record list by index; keep it stable
+        self.maintain_memory()
+        now = time.monotonic()
+        if now - self._last_gc < _GC_INTERVAL_SECONDS:
+            return
+        self._last_gc = now
+        gc.collect()
+
+    def maintain_memory(self, *, force_gc: bool = False) -> int:
+        """Bound RAM for long runs.
+
+        Older trace records and buffer-history entries are moved to a
+        compressed temporary spool on disk (still included in exports). Call
+        only between events, never while a caller holds list indices into
+        ``interceptor.records``. Returns the number of entries moved.
+        """
+        moved = 0
+        compact = getattr(self.interceptor, "compact", None)
+        if callable(compact):
+            moved += int(compact() or 0)
+        moved += int(self.buffer_history.compact() or 0)
+        if force_gc or moved:
+            gc.collect()
+        return moved
 
     def set_execution_mode(self, mode: str) -> None:
         """Switch live between Step and Automatic execution."""
@@ -374,6 +576,7 @@ class Simulation:
         self.notify_gui()
 
     def stop_execution(self) -> None:
+        self._motion_holds.clear()
         if self._auto_timer is not None:
             self._auto_timer.stop()
         if self._jump_timer is not None:
@@ -395,6 +598,10 @@ class Simulation:
             self.run_state != "running" or self.execution_mode != "single"
         ):
             return False
+        if self.waiting_for_robots:
+            self.last_error = "All agents wait for their TurtleBots to arrive."
+            self.notify_gui()
+            return False
         return self._execute_next_event() is not None
 
     def _schedule_automatic_step(self) -> None:
@@ -408,7 +615,12 @@ class Simulation:
         ):
             return
 
-        if float(self.speed_factor) == -1.0:
+        if self.waiting_for_robots:
+            # Nothing may run until a robot arrives; external_motion_finished
+            # restarts the timer.
+            return
+        speed = self._effective_speed_factor()
+        if speed == -1.0:
             self._auto_timer.start(0)
             return
         # The previous visible event already established how far the shared
@@ -416,14 +628,26 @@ class Simulation:
         # absolute timestamp as a duration and lets lagging agents catch up
         # without adding artificial wall-clock time.
         delay = max(0.0, float(self._last_global_time_delta))
-        factor = 100.0 / float(self.speed_factor)
+        factor = 100.0 / speed
         milliseconds = max(1, round(delay * factor * 1000))
         self._auto_timer.start(milliseconds)
 
     def _automatic_tick(self) -> None:
+        try:
+            self._automatic_tick_inner()
+        except Exception as exc:
+            traceback.print_exc()
+            self.last_error = (
+                f"Automatic execution paused after {type(exc).__name__}: {exc}"
+            )
+            self.pause()
+
+    def _automatic_tick_inner(self) -> None:
         if self.run_state != "running" or self.execution_mode != "automatic":
             return
-        if float(self.speed_factor) == -1.0:
+        if self.waiting_for_robots:
+            return
+        if self._effective_speed_factor() == -1.0:
             deadline = time.perf_counter() + 0.010
             processed = 0
             while (
@@ -432,7 +656,9 @@ class Simulation:
                 and time.perf_counter() < deadline
                 and processed < 128
             ):
-                if self._execute_next_event(notify=False) is None and not self.agent_list:
+                if self._execute_next_event(notify=False) is None and (
+                    not self.agent_list or self.waiting_for_robots
+                ):
                     break
                 processed += 1
             self.notify_gui()
@@ -461,6 +687,11 @@ class Simulation:
             self._rebuild_schedule()
             agent = self._pop_scheduled_agent()
         if agent is None:
+            if self._motion_holds:
+                # Every remaining agent waits for its robot: not finished.
+                if notify:
+                    self.notify_gui()
+                return None
             self.run_state = "finished"
             if notify:
                 self.notify_gui(force=True)
@@ -522,6 +753,7 @@ class Simulation:
                 return None
 
             agent.actr_time = event_time
+            agent.consecutive_failures = 0
             # Agents run on independent absolute pyactr clocks.  The shared
             # elapsed model time is the furthest local clock reached, not the
             # sum of event timestamps.
@@ -545,14 +777,38 @@ class Simulation:
                 self.notify_gui()
             return agent, event
 
-        except (
-            simpy.core.EmptySchedule,
-            AttributeError,
-            IndexError,
-            RuntimeError,
-            TypeError,
-        ) as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            # EmptySchedule is the normal signal for a model without a
+            # matching production; every other exception is unexpected but
+            # must not end a long run. The agent is rebuilt on its absolute
+            # timeline. Agents that fail persistently are removed.
+            if isinstance(exc, simpy.core.EmptySchedule):
+                self.last_error = (
+                    f"{agent.name}: no production matched (EmptySchedule); "
+                    "restarted from its initial goal."
+                )
+            else:
+                self.last_error = f"{agent.name}: {type(exc).__name__}: {exc}"
+            failures = int(getattr(agent, "consecutive_failures", 0)) + 1
+            agent.consecutive_failures = failures
+            if not isinstance(exc, simpy.core.EmptySchedule):
+                self.interceptor.trace_external(
+                    timestamp=self.global_sim_time,
+                    agent_name=agent.name,
+                    event_type="RUNTIME_ERROR",
+                    event=f"{type(exc).__name__}: {exc}",
+                )
+            if failures >= _MAX_CONSECUTIVE_AGENT_FAILURES:
+                self.last_error = (
+                    f"{agent.name} was removed after {failures} consecutive "
+                    f"failures. Last error: {type(exc).__name__}: {exc}"
+                )
+                self._remove_agent(agent)
+                if not self.agent_list:
+                    self.run_state = "finished"
+                if notify:
+                    self.notify_gui(force=True)
+                return None
             try:
                 agent.handle_empty_schedule()
                 self.buffer_history.capture_agent(
@@ -610,17 +866,26 @@ class Simulation:
         )
 
     def _pop_scheduled_agent(self) -> AgentConstruct | None:
+        deferred: list[tuple[float, int, int, AgentConstruct]] = []
+        chosen: AgentConstruct | None = None
         while self._schedule_heap:
-            _time, _serial, version, agent = heapq.heappop(
-                self._schedule_heap
-            )
+            entry = heapq.heappop(self._schedule_heap)
+            _time, _serial, version, agent = entry
             identifier = id(agent)
             if identifier not in self._active_agent_ids:
                 continue
             if self._schedule_versions.get(identifier) != version:
                 continue
-            return agent
-        return None
+            if self._motion_holds and agent.name in self._motion_holds:
+                # The robot of this agent is still moving: keep the entry
+                # but let other agents continue.
+                deferred.append(entry)
+                continue
+            chosen = agent
+            break
+        for entry in deferred:
+            heapq.heappush(self._schedule_heap, entry)
+        return chosen
 
     def _rebuild_schedule(self) -> None:
         self._schedule_heap.clear()
@@ -628,6 +893,7 @@ class Simulation:
             self._schedule_agent(agent)
 
     def _remove_agent(self, agent: AgentConstruct) -> None:
+        self._motion_holds.pop(str(getattr(agent, "name", "")), None)
         if agent in self.agent_list:
             self.agent_list.remove(agent)
         identifier = id(agent)
@@ -658,8 +924,18 @@ class Simulation:
         self.notify_gui()
 
     def _jump_tick(self) -> None:
+        try:
+            self._jump_tick_inner()
+        except Exception as exc:
+            traceback.print_exc()
+            self.last_error = f"Production jump stopped after {type(exc).__name__}: {exc}"
+            self._finish_jump(found=False)
+
+    def _jump_tick_inner(self) -> None:
         if not self.jumping:
             return
+        if self.waiting_for_robots:
+            return  # resumed by external_motion_finished
         if not self.agent_list:
             self._finish_jump(found=False, finished=True)
             return

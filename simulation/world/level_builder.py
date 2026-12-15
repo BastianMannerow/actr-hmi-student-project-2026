@@ -5,9 +5,12 @@ The map retains the 22 x 25 geometry and permanent wall layout. Every build:
 * places all enabled agents on distinct random free cells;
 * places exactly three fire targets on distinct random free cells;
 * places burning bushes on strategically relevant shortest-path cells;
-* randomly determines whether each bush is passable;
-* guarantees that every agent can reach every target even if all bushes turn
-  out to be impassable.
+* keeps every burning bush passable; driving through a bush twice stamps it
+  out (see ``Environment``);
+* guarantees that every agent can reach every target even if an agent treats
+  every bush as impassable.
+
+``custom_grid`` builds the layout drawn in the GUI Level Editor instead.
 """
 
 from __future__ import annotations
@@ -25,7 +28,14 @@ LEVEL_DIMENSIONS: dict[str, tuple[int, int]] = {
 }
 
 
-def level_dimensions(level_type: str) -> tuple[int, int]:
+def level_dimensions(
+    level_type: str, custom_level: dict[str, Any] | None = None
+) -> tuple[int, int]:
+    if level_type == "custom_grid":
+        from simulation.config.models import normalize_custom_level
+
+        layout = normalize_custom_level(custom_level)
+        return int(layout["height"]), int(layout["width"])
     try:
         return LEVEL_DIMENSIONS[level_type]
     except KeyError as exc:
@@ -36,11 +46,113 @@ def build_level(
     level_type: str,
     agents: Sequence[Any],
     rng: Optional[random.Random] = None,
+    *,
+    custom_level: dict[str, Any] | None = None,
 ) -> list[list[Any | None]]:
+    if level_type == "custom_grid":
+        return _custom_grid(custom_level, agents, rng or random.Random())
     if level_type != "turtle_simulation":
         raise ValueError(f"Unknown virtual level: {level_type!r}")
     height, width = level_dimensions(level_type)
     return _turtle_simulation(height, width, agents, rng or random.Random())
+
+
+def random_custom_layout(
+    width: int, height: int, rng: Optional[random.Random] = None
+) -> dict[str, Any]:
+    """Generate an editor layout with walls, fires and three rescue targets.
+
+    Used by the Level Editor's "Randomize" action. Agent starts are not fixed
+    so that every restart places the configured agents randomly.
+    """
+    rng = rng or random.Random()
+    grid = [["." for _ in range(width)] for _ in range(height)]
+    for row in range(height):
+        for column in range(width):
+            if row in {0, height - 1} or column in {0, width - 1}:
+                grid[row][column] = "X"
+    interior = [
+        (row, column)
+        for row in range(1, height - 1)
+        for column in range(1, width - 1)
+    ]
+    rng.shuffle(interior)
+    walls: set[tuple[int, int]] = {
+        (row, column)
+        for row in range(height)
+        for column in range(width)
+        if grid[row][column] == "X"
+    }
+    wall_budget = max(0, int(len(interior) * 0.16))
+    for cell in interior[:wall_budget]:
+        candidate = walls | {cell}
+        component = _largest_open_component(height, width, candidate)
+        free_total = height * width - len(candidate)
+        if len(component) == free_total:
+            walls.add(cell)
+            grid[cell[0]][cell[1]] = "X"
+    free = [cell for cell in interior if cell not in walls]
+    rng.shuffle(free)
+    for cell in free[:3]:
+        grid[cell[0]][cell[1]] = "F"
+    for cell in free[3 : 3 + max(1, len(free) // 25)]:
+        grid[cell[0]][cell[1]] = "B"
+    return {
+        "width": width,
+        "height": height,
+        "rows": ["".join(row) for row in grid],
+    }
+
+
+def validate_custom_level(custom_level: dict[str, Any] | None) -> None:
+    """Reject editor layouts that cannot host a meaningful simulation."""
+    from simulation.config.models import normalize_custom_level
+
+    layout = normalize_custom_level(custom_level)
+    rows = layout["rows"]
+    free = sum(row.count(".") + row.count("A") for row in rows)
+    if free < 1:
+        raise ValueError(
+            "The custom grid needs at least one free cell or agent start."
+        )
+
+
+def _custom_grid(
+    custom_level: dict[str, Any] | None,
+    agents: Sequence[Any],
+    rng: random.Random,
+) -> list[list[Any | None]]:
+    from simulation.config.models import normalize_custom_level
+
+    layout = normalize_custom_level(custom_level)
+    height, width = int(layout["height"]), int(layout["width"])
+    matrix = _empty(height, width)
+    starts: list[tuple[int, int]] = []
+    free: list[tuple[int, int]] = []
+    for row, text in enumerate(layout["rows"]):
+        for column, code in enumerate(text):
+            if code == "X":
+                matrix[row][column] = BurningTree()
+            elif code == "B":
+                matrix[row][column] = BurningBush(passable=True)
+            elif code == "F":
+                matrix[row][column] = FireTarget()
+            elif code == "A":
+                starts.append((row, column))
+            else:
+                free.append((row, column))
+    # Agents use drawn start cells first (in reading order), then random
+    # free cells. Unused start markers simply become free ground.
+    rng.shuffle(free)
+    pool = list(starts) + free
+    if len(pool) < len(agents):
+        raise ValueError(
+            f"The custom grid has room for {len(pool)} agent(s) but "
+            f"{len(agents)} are configured. Add free cells or agent starts."
+        )
+    for agent, (row, column) in zip(agents, pool):
+        matrix[row][column] = agent
+    return matrix
 
 
 def _empty(height: int, width: int) -> list[list[Any | None]]:
@@ -116,7 +228,9 @@ def _turtle_simulation(
     # The all-blocked validation in _select_strategic_bushes guarantees target
     # reachability for every possible random combination of bush passability.
     for row, column in bush_positions:
-        matrix[row][column] = BurningBush(passable=rng.random() < 0.50)
+        # Bushes look uncertain to the agents but are always passable. They
+        # are stamped out after being driven through twice.
+        matrix[row][column] = BurningBush(passable=True)
 
     for row, column in target_positions:
         matrix[row][column] = FireTarget()

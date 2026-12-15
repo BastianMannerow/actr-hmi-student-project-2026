@@ -29,8 +29,9 @@ class AgentTreeWidget(QTreeWidget):
         self.setIndentation(18)
         self.setRootIsDecorated(True)
         self.setAnimated(True)
-        self.setMinimumWidth(180)
+        self.setMinimumWidth(150)
         self.setMaximumWidth(320)
+        self.auto_expand = False
         self._signature: tuple[tuple[str, tuple[str, ...]], ...] = ()
         self.itemSelectionChanged.connect(self._emit_selection)
 
@@ -60,6 +61,7 @@ class AgentTreeWidget(QTreeWidget):
         self.blockSignals(True)
         self.clear()
         selected_item: QTreeWidgetItem | None = None
+        first_item: QTreeWidgetItem | None = None
         for agent_type, names in signature:
             parent = QTreeWidgetItem([agent_type])
             font = parent.font(0)
@@ -85,7 +87,13 @@ class AgentTreeWidget(QTreeWidget):
                 parent.addChild(child)
                 if runtime_name == preserve_runtime_name:
                     selected_item = child
-            parent.setExpanded(False)
+            parent.setExpanded(self.auto_expand)
+            if selected_item is None and self.auto_expand and names and first_item is None:
+                first_item = parent.child(0)
+        if selected_item is None and first_item is not None:
+            # Live inspector: show the first agent right away instead of
+            # asking the user to expand a type and pick one.
+            selected_item = first_item
         if selected_item is not None:
             self.setCurrentItem(selected_item)
             selected_item.parent().setExpanded(True)

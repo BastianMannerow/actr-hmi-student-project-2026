@@ -27,8 +27,13 @@ class SimulationHistoryExporter:
             destination = destination.with_suffix(".zip")
         destination.parent.mkdir(parents=True, exist_ok=True)
 
-        records = list(
-            getattr(getattr(simulation, "interceptor", None), "records", [])
+        tracer = getattr(simulation, "interceptor", None)
+        all_records = getattr(tracer, "all_records", None)
+        # Include records that were spooled to disk during long runs.
+        records = (
+            all_records()
+            if callable(all_records)
+            else list(getattr(tracer, "records", []))
         )
         history_recorder = getattr(simulation, "buffer_history", None)
         all_buffer_histories = (
@@ -311,6 +316,12 @@ class SimulationHistoryExporter:
             "width": len(matrix[0]) if matrix and matrix[0] else 0,
             "height": len(matrix),
             "cells": cells,
+            "extinguished_fires": list(getattr(environment, "extinguished_fires", []) or []),
+            "robots": (
+                environment.robot_status()
+                if callable(getattr(environment, "robot_status", None))
+                else []
+            ),
         }
 
     @staticmethod
